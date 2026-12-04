@@ -1,0 +1,55 @@
+calendar_url: https://tradingeconomics.com/canada/earnings
+timezone: America/Toronto
+
+selection:
+  max_companies_per_run: 1     # 1 company = 2 videos (explainer + short)
+  min_importance: 3            # Trading Economics star level; 3 = "High Market Impact"
+  min_market_cap: 10000000000  # CAD/USD as shown on the calendar ($10B)
+  symbol_suffix: ":CN"         # Canadian listings only (skips e.g. LULU:US)
+
+documents:
+  ir_sources_file: data/ir_sources.yaml
+  max_pdfs_per_company: 4
+  max_pdf_mb: 150              # NotebookLM per-source limit is ~200MB
+  extra_web_sources: 2
+  exclude_domains:             # paywalled / unscrapable sources NotebookLM can't read
+    - bloomberg.com
+    - wsj.com
+    - ft.com
+    - theglobeandmail.com
+    - barrons.com
+  use_playwright_fallback: true
+
+video:
+  backend: notebooklm
+  prompt_file: prompts/video_prompt.txt
+  language: en
+  style: AUTO_SELECT           # AUTO_SELECT, CLASSIC, WHITEBOARD, ...
+  formats: [EXPLAINER, SHORT]
+  timeout_seconds: 3600
+  notebooklm_profile: null     # notebooklm-py profile name (use a dedicated Google account)
+
+llm:
+  model: gemini-flash-latest   # any Gemini model id; used for titles/descriptions + web search
+
+youtube:
+  client_secrets: secrets/client_secret.json
+  token_file: secrets/youtube_token.json
+  privacy: public              # public | unlisted | private
+  category_id: "25"            # 25 = News & Politics, 27 = Education
+  made_for_kids: false
+  contains_synthetic_media: true
+  notify_subscribers: true
+  playlist_id: ""              # optional playlist to add videos to
+  channel_name: ""             # used in descriptions
+  default_tags: [TSX, earnings, Canadian stocks, quarterly results, investing]
+  disclaimer: >-
+    This video is AI-generated from the company's public filings and news coverage.
+    It is for information only and is not financial advice. Always verify figures with the original sources.
+
+notify:
+  method: ntfy                 # ntfy | telegram | email | none
+
+storage:
+  runs_dir: data/runs
+  state_db: data/state.db

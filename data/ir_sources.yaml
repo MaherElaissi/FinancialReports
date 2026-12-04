@@ -1,0 +1,27 @@
+# TSX ticker -> investor-relations page that lists the quarterly result PDFs.
+# Verify each URL once in a browser. Missing tickers are auto-discovered
+# (Gemini + Google Search) and appended here with verified: false.
+RY:
+  name: Royal Bank of Canada
+  ir_url: https://www.rbc.com/investor-relations/financial-information.html
+  verified: false
+TD:
+  name: TD Bank
+  ir_url: https://www.td.com/ca/en/about-td/for-investors/investor-relations/financial-information/financial-reports/quarterly-results
+  verified: false
+BMO:
+  name: Bank of Montreal
+  ir_url: https://investor.bmo.com/english/financial-information/quarterly-financials/default.aspx
+  verified: false
+BNS:
+  name: Bank of Nova Scotia
+  ir_url: https://www.scotiabank.com/ca/en/about/investors-shareholders/financial-results.html
+  verified: false
+CM:
+  name: CIBC
+  ir_url: https://www.cibc.com/en/about-cibc/investor-relations/quarterly-results.html
+  verified: false
+NA:
+  name: National Bank of Canada
+  ir_url: https://www.nbc.ca/about-us/investors/financial-information/quarterly-results.html
+  verified: false

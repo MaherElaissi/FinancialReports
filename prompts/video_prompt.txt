@@ -1,0 +1,4 @@
+<<< PASTE YOUR NOTEBOOKLM PROMPT HERE >>>
+
+You can use these placeholders, filled in automatically for each company:
+{company}  {ticker}  {fiscal}  {date}
