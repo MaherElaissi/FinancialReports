@@ -8,7 +8,7 @@ foreach ($s in $runs.Keys) {
              -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$root\scripts\run.ps1`" -Session $s"
   $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $runs[$s]
   $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 3)
-  Register-ScheduledTask -TaskName "earnings2video-$s" -Action $action -Trigger $trigger `
+  Register-ScheduledTask -TaskName "FinancialReports-$s" -Action $action -Trigger $trigger `
                          -Settings $settings -Force | Out-Null
-  Write-Host "Registered earnings2video-$s at $($runs[$s])"
+  Write-Host "Registered FinancialReports-$s at $($runs[$s])"
 }

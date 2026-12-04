@@ -1,4 +1,4 @@
-# earnings2video
+# FinancialReports
 
 Daily pipeline: **Trading Economics earnings calendar → pick top TSX company → download quarterly-results PDFs + 2 news links → NotebookLM Explainer + Short → upload to YouTube → notify you.**
 
@@ -19,7 +19,7 @@ pipeline.py      CLI that wires everything together
 ## 1. Install (Windows, local)
 
 ```powershell
-cd earnings2video
+cd FinancialReports
 py -3.12 -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
