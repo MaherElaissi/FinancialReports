@@ -88,7 +88,7 @@ FAIL  Gemini     429 RESOURCE_EXHAUSTED. ...
 OK    YouTube    channel 'Financial Reports' (UC...)
 ```
 
-- **NotebookLM**: signed in, plus the five-hour and weekly usage.
+- **NotebookLM**: signed in, plus the five-hour and weekly usage. If the sign-in expired, it runs `notebooklm login` first: a browser window opens, sign in to the NotebookLM Google account there (it waits 5 minutes).
 - **Gemini**: a Google Search grounded request, the kind used for news links and IR page discovery. If only that fails, the message says the key itself still works.
 - **YouTube**: the token is valid (refreshed if needed) and belongs to `youtube.channel_name`.
 
@@ -121,6 +121,7 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 | `done` / `failed` / `skip` | finished | nothing |
 
 - **NotebookLM quota:** a report only starts new videos when fewer than `selection.max_companies_per_day` (2) reports started today and NotebookLM's five-hour usage (`notebooklm usage`) is under `video.max_usage_percent` (30%); an explainer + Short cost about 70%. Otherwise it waits for a later run (`last_error` says why). `max_companies_per_run` (2) also applies. Uploading videos that already exist, or waiting for videos already generating, is not limited.
+- **NotebookLM signed out:** before the first report that needs NotebookLM, a run checks the sign-in. If it expired, the run starts `notebooklm login`, which opens a browser window and waits up to `video.login_timeout_seconds` (300) for you to sign in. If you do, the run carries on. If nobody signs in (e.g. you're away), the reports that need NotebookLM wait for a later run without using an attempt (`last_error`: *waiting: NotebookLM is signed out…*), you get a notification, and the run ends with an error. Reports with videos ready to upload still go ahead. Turn the automatic login off with `video.login_when_signed_out: false`; then sign in yourself with `notebooklm login`.
 - A failed run adds 1 to `attempts`; the next run continues from the same stage. After `selection.max_attempts` (3) the row becomes `failed`. Retry it with `python -m e2v.pipeline run --ticker TD --date 2026-12-03`, or clear `stage` and `attempts` in the CSV.
 - You can add a report by hand: a row with `symbol` (e.g. `RY.TO`), `company` and `earnings_date` is enough. Set `stage` to `skip` to leave one out.
 - Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.

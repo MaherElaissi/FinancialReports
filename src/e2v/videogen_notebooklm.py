@@ -203,3 +203,66 @@ def generate_videos(title, pdfs, urls, prompt, vcfg, out_dir: Path, formats: lis
         vcfg.get("style", "AUTO_SELECT"),
         vcfg.get("language", "en"), int(vcfg.get("timeout_seconds", 3600)), out_dir,
         vcfg.get("notebooklm_profile"), notebook_id, tasks or {}, want_facts, on_status, on_save))
+
+
+def is_signed_out(exc: BaseException) -> bool:
+    """True when NotebookLM refused because the saved sign-in expired (not quota, not network)."""
+    from notebooklm.exceptions import AuthError
+
+    while exc is not None:
+        if isinstance(exc, AuthError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def login(vcfg, timeout: int | None = None) -> bool:
+    """Run `notebooklm login`: it opens a browser window, waits up to `timeout` seconds for the
+    Google sign-in and saves it. True if it says it saved one."""
+    import shutil
+    import subprocess
+    import sys
+
+    exe = Path(sys.executable).with_name("notebooklm.exe" if sys.platform == "win32" else "notebooklm")
+    cmd = [str(exe) if exe.exists() else (shutil.which("notebooklm") or "notebooklm")]
+    if vcfg.get("notebooklm_profile"):
+        cmd += ["--profile", vcfg.get("notebooklm_profile")]
+    timeout = int(timeout or vcfg.get("login_timeout_seconds", 300))
+    cmd += ["login", "--browser-timeout", str(timeout)]
+    log.warning("NotebookLM is signed out: running `%s`. Sign in to the Google account in the "
+                "browser window that opens (%d min).", " ".join(cmd[1:]), timeout // 60)
+    try:
+        done = subprocess.run(cmd, timeout=timeout + 60, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.error("notebooklm login did not finish: %s", exc)
+        return False
+    out = " ".join((done.stdout + " " + done.stderr).split())
+    if done.returncode != 0:
+        log.error("notebooklm login failed (exit %s): %s", done.returncode, out[-400:])
+        return False
+    log.info("notebooklm login finished: %s", out[-200:])
+    return True
+
+
+def ensure_signed_in(vcfg, allow_login: bool = True) -> str | None:
+    """None if NotebookLM accepts the saved sign-in (after `notebooklm login` if it had
+    expired and allow_login); otherwise why not. Other errors (network, usage meter) are not
+    sign-in problems: they return None and the caller carries on as before."""
+    try:
+        get_usage(vcfg)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        if not is_signed_out(exc):
+            return None
+    if not allow_login or not vcfg.get("login_when_signed_out", True):
+        return "NotebookLM is signed out: run notebooklm login"
+    if login(vcfg):
+        try:
+            get_usage(vcfg)
+            log.info("NotebookLM sign-in restored")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            if not is_signed_out(exc):
+                return None
+    return "NotebookLM is signed out and nobody signed in: run notebooklm login"
