@@ -202,9 +202,13 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
             f'<td>{_log_link(j, logs_dir)}</td></tr>')
     jobs_html = "".join(job_rows) or '<tr><td colspan="6" class="empty">No runs yet</td></tr>'
 
+    running = bool(last and _job_result(last)[0] == "Running")
+    run_btn = ('<button class="btn" id="run-btn" type="button" disabled>Job running…</button>'
+               if running else
+               '<button class="btn" id="run-btn" type="button">Run job now</button>')
     return PAGE.format(now=_e(f"{now:%a %b} {now.day}, {now:%H:%M}"), tiles=tiles_html,
                        filters=filter_html, reports=reports_html, jobs=jobs_html,
-                       checks=_checks_html(checks or {}))
+                       checks=_checks_html(checks or {}), run_btn=run_btn)
 
 
 def page_path(cfg) -> Path:
@@ -293,9 +297,13 @@ ul.notes {{ margin: 0; padding: 0; list-style: none; }} ul.notes li {{ margin: 2
   padding: 6px 14px; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }}
 .btn:disabled {{ opacity: .6; cursor: progress; }}
 #check-msg {{ font-size: 12px; margin-right: auto; margin-left: 12px; }}
+.head-right {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+#run-msg {{ font-size: 12px; }}
 </style></head>
 <body><main>
-<header><h1>Financial Reports</h1><span class="dim">Updated {now} · reloads every minute</span></header>
+<header><h1>Financial Reports</h1><div class="head-right">
+<span class="dim">Updated {now} · reloads every minute</span><span id="run-msg" class="dim"></span>
+{run_btn}</div></header>
 <section class="tiles">{tiles}</section>
 
 <div class="section-head"><h2>Connections</h2><span id="check-msg" class="dim"></span>
@@ -331,25 +339,40 @@ let saved = "all";
 try {{ saved = localStorage.getItem(KEY) || "all"; }} catch (e) {{}}
 if (document.querySelector(`.filters button[data-f="${{saved}}"]`)) apply(saved);
 
-const btn = document.getElementById("check-btn"), msg = document.getElementById("check-msg");
-btn.addEventListener("click", async () => {{
-  if (!location.protocol.startsWith("http")) {{
-    msg.textContent = "The button needs the dashboard server: run python -m e2v.pipeline dashboard "
-      + "(or python -m e2v.pipeline check in a terminal).";
-    msg.className = "bad-text";
-    return;
-  }}
-  btn.disabled = true; msg.className = "dim";
-  msg.textContent = "Checking NotebookLM, Gemini and YouTube… (about 10 s)";
-  try {{
-    const r = await fetch("/api/check", {{ method: "POST", headers: {{ "X-E2V-Check": "1" }} }});
-    if (!r.ok) throw new Error(r.status === 409 ? "a check is already running" : "HTTP " + r.status);
-    location.reload();
-  }} catch (e) {{
-    msg.textContent = "Check could not run: " + e.message
-      + (e instanceof TypeError ? " (is the dashboard server still running?)" : "");
-    msg.className = "bad-text"; btn.disabled = false;
-  }}
+// Buttons that need the dashboard server (python -m e2v.pipeline dashboard).
+function serverAction(btnId, msgId, url, busyText, onOk) {{
+  const btn = document.getElementById(btnId), msg = document.getElementById(msgId);
+  if (!btn) return;
+  btn.addEventListener("click", async () => {{
+    if (!location.protocol.startsWith("http")) {{
+      msg.textContent = "The button needs the dashboard server: run python -m e2v.pipeline dashboard "
+        + "and open http://127.0.0.1:8765/";
+      msg.className = "bad-text";
+      return;
+    }}
+    if (btnId === "run-btn" && !confirm("Start the job now? It works through every due report "
+        + "and can make videos and publish them to YouTube.")) return;
+    btn.disabled = true; msg.className = "dim"; msg.textContent = busyText;
+    try {{
+      const r = await fetch(url, {{ method: "POST", headers: {{ "X-E2V-Check": "1" }} }});
+      if (!r.ok) {{
+        let err = "HTTP " + r.status;
+        try {{ err = (await r.json()).error || err; }} catch (e) {{}}
+        throw new Error(err);
+      }}
+      onOk(msg);
+    }} catch (e) {{
+      msg.textContent = "Could not run: " + e.message
+        + (e instanceof TypeError ? " (is the dashboard server still running?)" : "");
+      msg.className = "bad-text"; btn.disabled = false;
+    }}
+  }});
+}}
+serverAction("check-btn", "check-msg", "/api/check",
+  "Checking NotebookLM, Gemini and YouTube… (about 10 s)", () => location.reload());
+serverAction("run-btn", "run-msg", "/api/run", "Starting the job…", msg => {{
+  msg.textContent = "Job started. It shows under Job runs in a few seconds; log: data/logs/<date>_Manual.log";
+  setTimeout(() => location.reload(), 8000);
 }});
 </script>
 </body></html>

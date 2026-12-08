@@ -70,7 +70,7 @@ python -m e2v.pipeline sync                        # only updates the queue and 
 python -m e2v.pipeline run                         # the job, in this window
 ```
 
-Or start the scheduled task, which runs the same job in the background and logs to `data/logs/<date>_Every5h.log` (no environment needed):
+Or click **Run job now** on the dashboard (see Dashboard below), or start the scheduled task, which runs the same job in the background and logs to `data/logs/<date>_Every5h.log` (no environment needed):
 
 ```powershell
 Start-ScheduledTask -TaskName 'FinancialReports-Every5h'
@@ -146,6 +146,8 @@ Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--po
 3. Keep that PowerShell window open while you use the button. Closing it or pressing Ctrl+C stops the server.
 
 If the button says *"The button needs the dashboard server"*, you are on the plain file: the address bar shows `file:///C:/git/...` instead of `http://127.0.0.1:8765/`. Start the dashboard as above and use that address. Bookmark `http://127.0.0.1:8765/` (it works whenever `dashboard` is running) rather than the file.
+
+**Run job now** (top right, same dashboard server) starts the job right away, after you confirm. It is the same run as the scheduled task: it works through every due report, may make videos and publish them to YouTube, and respects the NotebookLM limits. It runs in the background, so closing the dashboard doesn't stop it. It logs to `data/logs/<date>_Manual.log` and shows under **Job runs** as `run --label Manual`. While a run is going the button shows *Job running…* and is disabled, and a run started another way still makes the new one do nothing (`skipped`).
 
 ## 4. Schedule it
 

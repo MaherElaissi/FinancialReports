@@ -1,8 +1,9 @@
 # Wrapper used by Task Scheduler. Usage: .\scripts\run.ps1 -Session Every5h
 #   Every5h: the regular run, every 5 hours (scripts/register_tasks.ps1)
 #   Retry:   the one-time run the job schedules for when NotebookLM usage resets
+#   Manual:  started from the dashboard's "Run job now" button (same run as Every5h)
 #   AM / PM: only today's before-open / after-close reports (manual use)
-param([ValidateSet("Every5h","Retry","AM","PM")][string]$Session = "Every5h")
+param([ValidateSet("Every5h","Retry","Manual","AM","PM")][string]$Session = "Every5h")
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $env:PYTHONPATH = "$root\src"

@@ -2,25 +2,57 @@
 
 `python -m e2v.pipeline dashboard` starts it on http://127.0.0.1:<port>/ (this computer only)
 and opens the browser. It serves the dashboard (rebuilt on each load) and data/logs/, nothing
-else from data/. POST /api/check runs the same checks as `python -m e2v.pipeline check`.
+else from data/. POST /api/check runs the same checks as `python -m e2v.pipeline check`;
+POST /api/run starts the job in the background (scripts/run.ps1 -Session Manual).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
+import os
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from . import check, dashboard
+from .state import State
 
 log = logging.getLogger(__name__)
+RUN_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run.ps1"
 CHECK_HEADER = "X-E2V-Check"  # a custom header: other websites can't send it to localhost
                               # without a CORS preflight, which this server never answers
 
 
+def running_job(cfg) -> dict | None:
+    """The run in progress, if any (started, not finished, not stale)."""
+    cutoff = dt.datetime.now() - dt.timedelta(hours=dashboard.STALE_HOURS)
+    for j in State(cfg.path(cfg.storage.state_db)).jobs(10):
+        if not j["finished_at"] and dt.datetime.fromisoformat(j["started_at"]) > cutoff:
+            return j
+    return None
+
+
+def start_run() -> None:
+    """Start scripts/run.ps1 -Session Manual detached: it keeps going if the server stops,
+    takes the same run lock as the scheduled task and logs to data/logs/<date>_Manual.log."""
+    flags = 0
+    if os.name == "nt":
+        # A hidden console of its own: Ctrl+C on the dashboard doesn't reach it. Not
+        # DETACHED_PROCESS: powershell.exe without any console exits without running the script.
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RUN_SCRIPT),
+         "-Session", "Manual"],
+        cwd=RUN_SCRIPT.parents[1], creationflags=flags, close_fds=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def make_handler(cfg):
     lock = threading.Lock()  # one check at a time
+    started = {"at": None}   # last run started here: it takes a few seconds to show in state.db
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # quiet: one debug line per request
@@ -48,9 +80,28 @@ def make_handler(cfg):
                     return self._send(200, f.read_bytes(), "text/plain; charset=utf-8")
             self._send(404, b"Not found", "text/plain")
 
+        def _json(self, code: int, data) -> None:
+            self._send(code, json.dumps(data).encode(), "application/json")
+
         def do_POST(self):
-            if urlparse(self.path).path != "/api/check" or self.headers.get(CHECK_HEADER) != "1":
+            path = urlparse(self.path).path
+            if self.headers.get(CHECK_HEADER) != "1" or path not in ("/api/check", "/api/run"):
                 return self._send(404, b"Not found", "text/plain")
+            if path == "/api/run":
+                with lock:
+                    job = running_job(cfg)
+                    if job:
+                        return self._json(409, {"error": f"a run is already in progress "
+                                                         f"(started {job['started_at'][11:16]})"})
+                    if started["at"] and dt.datetime.now() - started["at"] < dt.timedelta(minutes=1):
+                        return self._json(409, {"error": "a run was just started"})
+                    try:
+                        start_run()
+                        started["at"] = dt.datetime.now()
+                    except OSError as exc:
+                        return self._json(500, {"error": f"could not start the run: {exc}"})
+                log.info("Started a manual run")
+                return self._json(202, {"started": True})
             if not lock.acquire(blocking=False):
                 return self._send(409, b'{"error": "a check is already running"}', "application/json")
             try:
