@@ -1,20 +1,21 @@
 # FinancialReports
 
-Daily pipeline: **Trading Economics earnings calendar → pick top TSX company → download quarterly-results PDFs + 2 news links → NotebookLM Explainer + Short → upload to YouTube → notify you.**
+Daily pipeline: **earnings calendars → status file (one row per TSX report) → download every quarterly-results PDF + 2 news links → NotebookLM Explainer + Short → upload to YouTube → notify you.** Every run continues each report where the last run stopped.
 
 ```
 calendar_te.py   parse https://tradingeconomics.com/canada/earnings (plain HTML, no browser needed)
 calendar_yahoo.py parse https://ca.finance.yahoo.com/calendar/earnings (Playwright; merged with the above)
-selector.py      this month up to today (selection.window) + ":CN" + "High Market Impact" star + market cap -> top N
-collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> rank & download PDFs
+selector.py      ":CN" + market cap ($1B+) -> report goes into the status file
+collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> every PDF of the report's quarter
 llm.py           Gemini + Google Search grounding: news links, IR discovery, JSON metadata
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
 video_tools.py   ffmpeg: make the Short vertical if needed
 metadata.py      YouTube title / description / tags from youtube.*_template in config.yaml (+ sources, disclaimer, #Shorts)
 youtube.py       resumable upload, AI-content flag, optional playlist
 notify.py        ntfy / Telegram / email
-state.py         SQLite: once a company/quarter is done or failed it is never picked again
-report_status.py data/report_status.csv: one row per report (PDFs, notebook link, video + upload status)
+state.py         SQLite copy of notebook / video task / YouTube IDs, so nothing is created or uploaded twice
+report_status.py data/report_status.csv: the job queue, one row per report with its stage
+dashboard.py     data/dashboard.html: job run history + status of every report
 pipeline.py      CLI that wires everything together
 ```
 
@@ -30,14 +31,14 @@ winget install Gyan.FFmpeg          # ffmpeg + ffprobe on PATH
 copy .env.example .env               # then fill it in
 $env:PYTHONPATH = "src"
 pytest -q                            # parser tests (uses a saved copy of the calendar)
-python -m e2v.pipeline calendar      # live: shows today's companies and what it would pick
+python -m e2v.pipeline calendar      # live: calendars + what the next run would work on
 ```
 
 ## 2. Accounts and keys (one-time)
 
 **Use a dedicated Google account** for NotebookLM. The library is unofficial and uses undocumented APIs.
 
-1. **NotebookLM**: `notebooklm login`, then `notebooklm auth check --test`. Run `notebooklm usage` to see your daily video limits. 1 company/run = 2 videos.
+1. **NotebookLM**: `notebooklm login`, then `notebooklm auth check --test`. Run `notebooklm usage` to see your daily video limits. 1 report = 2 videos.
 2. **Gemini API key** (titles, descriptions, news search): create one at https://aistudio.google.com/apikey and put it in `.env` as `GEMINI_API_KEY`. Search grounding has a small cost per request beyond the free allowance.
 3. **YouTube upload**
    - In Google Cloud Console, create a project, enable **YouTube Data API v3**, configure the OAuth consent screen (External) and create an OAuth client of type **Desktop app**.
@@ -49,27 +50,126 @@ python -m e2v.pipeline calendar      # live: shows today's companies and what it
 
 ## 3. First runs
 
+### Open the Python environment
+
+In every new PowerShell window, before running any `python -m e2v.pipeline` or `notebooklm` command:
+
+```powershell
+cd C:\git\FinancialReports
+.venv\Scripts\Activate.ps1           # prompt now starts with (.venv)
+$env:PYTHONPATH = "src"
+```
+
+If activation fails with "running scripts is disabled", run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once. Type `deactivate` to leave.
+
+### Run the job now
+
+```powershell
+python -m e2v.pipeline check                       # can it reach NotebookLM, Gemini and YouTube?
+python -m e2v.pipeline sync                        # only updates the queue and shows what the run would do
+python -m e2v.pipeline run                         # the job, in this window
+```
+
+Or click **Run job now** on the dashboard (see Dashboard below), or start the scheduled task, which runs the same job in the background and logs to `data/logs/<date>_Every5h.log` (no environment needed):
+
+```powershell
+Start-ScheduledTask -TaskName 'FinancialReports-Every5h'
+Get-Content data\logs\$(Get-Date -Format yyyy-MM-dd)_Every5h.log -Tail 20 -Wait   # follow it; Ctrl+C to stop
+```
+
+### Check the connections
+
+`python -m e2v.pipeline check` makes one small real request to each service with the job's own credentials, and creates or uploads nothing:
+
+```
+OK    NotebookLM signed in; five-hour usage 62% (resets Tue 14:09), weekly 5%: a report waits for the reset
+FAIL  Gemini     429 RESOURCE_EXHAUSTED. ...
+      fix: check GEMINI_API_KEY in .env and the key's quota at https://aistudio.google.com
+OK    YouTube    channel 'Financial Reports' (UC...)
+```
+
+- **NotebookLM**: signed in, plus the five-hour and weekly usage.
+- **Gemini**: a Google Search grounded request, the kind used for news links and IR page discovery. If only that fails, the message says the key itself still works.
+- **YouTube**: the token is valid (refreshed if needed) and belongs to `youtube.channel_name`.
+
+Each `FAIL` line says how to fix it. The command exits 1 if anything failed. Check only some services with `check gemini youtube`, and add `-v` (`python -m e2v.pipeline -v check`) to see the requests and full errors. The results are also shown in the dashboard's **Connections** panel, which has a **Check connections** button (see Dashboard below).
+
+### Try one report first
+
 ```powershell
 python -m e2v.pipeline -v run --ticker NA --date 2026-12-04 --dry-run   # full run, no upload
 # check data/runs/2026-12-04_NA/: PDFs, explainer.mp4, short.mp4, *_metadata.json, facts.md
-python -m e2v.pipeline run --session AM                                 # real run
+python -m e2v.pipeline run                                              # real run
 ```
 
 Check `data/ir_sources.yaml`. The seeded bank URLs are **unverified**, so open each once in a browser and fix it if needed. Auto-discovered entries get appended with `verified: false`.
 
-A company is saved in `data/state.db` when its run finishes (done or failed) and is not picked again. Dry runs don't count. To retry a failed one: `python -m e2v.pipeline run --ticker TD --date 2026-12-03`. In `calendar` output, `x` marks already-picked companies.
+**Which PDFs are used:** every PDF on the IR page for the report's quarter, e.g. for RBC Q4 2026: `2026q4release`, `2026q4speech`, `2026q4slides`, `irdeck2026q4`, `2026q4strategicupdate`, `2026q4pillar3` and, for a Q4, that year's annual report (`ar_2026_e`). The quarter comes from the calendar, or else is the newest one named on the page; if those PDFs are more than 45 days older than the report date, the results are treated as not posted yet. French versions, proxy circulars, AIF and ESG reports are left out. Up to `documents.max_pdfs_per_company` (12). If no link names a quarter, the older keyword ranking is used.
+
+### How a run decides what to do: `data/report_status.csv`
+
+Each run first **syncs** the calendars: every qualifying report from the start of `selection.window` up to `selection.lookahead_days` (7) ahead gets a row. Future ones are `scheduled`. Then it works through every row whose date has come and that isn't finished, **starting at its first unfinished step**:
+
+| stage | meaning | next run does |
+|---|---|---|
+| `scheduled` | report date still ahead | nothing until the date (today's PM reports wait for the PM run) |
+| `pending` | due, not started | everything |
+| `documents` | collecting PDFs / news | downloads only the PDFs not in `data/runs/<date>_<ticker>/` yet; once `sources.json` is written this step is skipped |
+| `notebook` | notebook / videos in progress | reuses the notebook (adds only missing sources), waits for videos still generating, downloads finished ones, restarts only failed ones |
+| `ready` | videos made but not uploaded (e.g. after `--dry-run`) | uploads them |
+| `uploading` | upload interrupted | uploads only the video(s) not on YouTube yet |
+| `done` / `failed` / `skip` | finished | nothing |
+
+- **NotebookLM quota:** a report only starts new videos when fewer than `selection.max_companies_per_day` (2) reports started today and NotebookLM's five-hour usage (`notebooklm usage`) is under `video.max_usage_percent` (30%); an explainer + Short cost about 70%. Otherwise it waits for a later run (`last_error` says why). `max_companies_per_run` (2) also applies. Uploading videos that already exist, or waiting for videos already generating, is not limited.
+- A failed run adds 1 to `attempts`; the next run continues from the same stage. After `selection.max_attempts` (3) the row becomes `failed`. Retry it with `python -m e2v.pipeline run --ticker TD --date 2026-12-03`, or clear `stage` and `attempts` in the CSV.
+- You can add a report by hand: a row with `symbol` (e.g. `RY.TO`), `company` and `earnings_date` is enough. Set `stage` to `skip` to leave one out.
+- Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.
+- `python -m e2v.pipeline sync` only updates the CSV and prints what the next run would do.
+
+### Dashboard
+
+```powershell
+python -m e2v.pipeline dashboard
+```
+
+Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
+
+**Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
+
+**To use the Check connections button:**
+
+1. Open the Python environment (see *Open the Python environment* above), then start the dashboard:
+   ```powershell
+   python -m e2v.pipeline dashboard
+   ```
+2. It prints `Dashboard at http://127.0.0.1:8765/` and opens that page. Click **Check connections** there.
+3. Keep that PowerShell window open while you use the button. Closing it or pressing Ctrl+C stops the server.
+
+If the button says *"The button needs the dashboard server"*, you are on the plain file: the address bar shows `file:///C:/git/...` instead of `http://127.0.0.1:8765/`. Start the dashboard as above and use that address. Bookmark `http://127.0.0.1:8765/` (it works whenever `dashboard` is running) rather than the file.
+
+**Run job now** (top right, same dashboard server) starts the job right away, after you confirm. It is the same run as the scheduled task: it works through every due report, may make videos and publish them to YouTube, and respects the NotebookLM limits. It runs in the background, so closing the dashboard doesn't stop it. It logs to `data/logs/<date>_Manual.log` and shows under **Job runs** as `run --label Manual`. While a run is going the button shows *Job running…* and is disabled, and a run started another way still makes the new one do nothing (`skipped`).
 
 ## 4. Schedule it
 
 ```powershell
-.\scripts\register_tasks.ps1    # weekdays 08:00 (AM releases) and 18:00 (PM releases), local time
+.\scripts\register_tasks.ps1    # FinancialReports-Every5h: every 5 hours, from the next full hour
 ```
 
-The PC must be on and logged in. Logs are written to `data/logs/`.
+Every 5 hours matches NotebookLM's five-hour usage window. Each run continues every unfinished report; today's reports are only taken once released (`selection.release_times`, 07:30 / 17:30). Runs also happen on weekends: then they just finish uploads and retries. A run missed while the PC was off or asleep starts as soon as it's back, and runs also start on battery. Only one run works at a time (`data/run.lock`); a run that starts while another is going does nothing and shows as `skipped` on the dashboard.
+
+The PC must be on and you must be signed in (a locked screen is fine). Logs are written to `data/logs/<date>_Every5h.log`.
+
+Check the next runs:
+
+```powershell
+Get-ScheduledTask -TaskName 'FinancialReports*' | Get-ScheduledTaskInfo | Select-Object TaskName, NextRunTime, LastRunTime, LastTaskResult
+```
+
+**Runs when NotebookLM usage resets.** If a run ends with reports still waiting because NotebookLM's five-hour usage is above `video.max_usage_percent`, it registers a one-time task, `FinancialReports-Retry`, for 5 minutes after the usage resets (`retry_margin_minutes`). That run does the same, so new videos keep coming without you starting anything, until `max_companies_per_day` is reached (the next day's runs continue). It helps when the usage resets before the next 5-hour run. The retry only takes today's reports once they are released (`selection.release_times`, 07:30 / 17:30). It logs to `data/logs/<date>_Retry.log` and shows on the dashboard. Turn it off with `retry_after_usage_reset: false`. `Get-ScheduledTask FinancialReports-Retry | Get-ScheduledTaskInfo` shows when it will run next.
 
 ## 5. Move to GCP later
 
-- **Cloud Run Job** from the included `Dockerfile` (it has ffmpeg and Chromium) and **Cloud Scheduler** with 2 cron triggers (`--session AM` / `--session PM`). Set the task timeout to about 2 hours, since NotebookLM videos take 5–30 min each.
+- **Cloud Run Job** from the included `Dockerfile` (it has ffmpeg and Chromium) and **Cloud Scheduler** with a cron trigger every 5 hours (`run --label Every5h`). Set the task timeout to about 2 hours, since NotebookLM videos take 5–30 min each.
 - **Secret Manager** for `.env` values, `youtube_token.json` and the NotebookLM auth state. For headless NotebookLM auth, see `notebooklm login --master-token` in the notebooklm-py docs. That token is a full-account credential, which is another reason to use the dedicated account.
 - Move `data/state.db` to **Firestore** or a GCS bucket, because the Cloud Run filesystem is temporary.
 - YouTube and NotebookLM are separate consumer products. Being on GCP doesn't remove any OAuth step.

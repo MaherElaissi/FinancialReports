@@ -4,17 +4,30 @@ calendar_url: https://tradingeconomics.com/canada/earnings
 yahoo_calendar_url: https://ca.finance.yahoo.com/calendar/earnings?day={date}&offset=0&size=100
 timezone: America/Toronto
 
+# Every run adds the qualifying reports below to data/report_status.csv, then works on each
+# row whose date has come and that is not done yet, continuing where the last run stopped.
 selection:
-  window: month                # month = any report date from the 1st of this month up to today
-                               # (future dates skipped; already-picked companies skipped). today = today only
-  max_companies_per_run: 1     # 1 company = 2 videos (explainer + short)
-  min_importance: 3            # Trading Economics star level; 3 = "High Market Impact"
-  min_market_cap: 10000000000  # CAD/USD as shown on the calendar ($10B)
+  window: month                # calendar lookback: month = from the 1st of this month, today = today only
+  lookahead_days: 7            # also add reports coming up in the next N days (stage "scheduled")
+  max_companies_per_run: 2     # reports that start NEW videos per run (1 report = 2 videos)
+  max_companies_per_day: 2     # ... and per day (NotebookLM quota). Uploading videos that
+                               # already exist, or waiting for ones generating, is not limited
+  max_attempts: 3              # failed runs per report before it is marked "failed"
+  release_times: {AM: "07:30", PM: "17:30"}  # scheduled runs (every 5 h, retry) only take
+                               # today's reports after these local times (unknown session = AM)
+  min_importance: 1            # Trading Economics star level (3 = "High Market Impact"); 1 = any,
+                               # so market cap decides (Yahoo rates $1-10B companies 2 stars)
+  min_market_cap: 1000000000   # CAD/USD as shown on the calendar ($1B)
   symbol_suffix: ":CN"         # Canadian listings only (skips e.g. LULU:US)
+
+# When reports still wait for NotebookLM quota at the end of a run, register the one-time
+# Windows task FinancialReports-Retry for when the five-hour usage resets (+ margin).
+retry_after_usage_reset: true
+retry_margin_minutes: 5
 
 documents:
   ir_sources_file: data/ir_sources.yaml
-  max_pdfs_per_company: 4
+  max_pdfs_per_company: 12     # every PDF of the report's quarter (release, report, slides, ...)
   max_pdf_mb: 150              # NotebookLM per-source limit is ~200MB
   extra_web_sources: 2
   exclude_domains:             # paywalled / unscrapable sources NotebookLM can't read
@@ -32,6 +45,8 @@ video:
   style: AUTO_SELECT           # AUTO_SELECT, CLASSIC, WHITEBOARD, ...
   formats: [EXPLAINER, SHORT]
   timeout_seconds: 3600
+  max_usage_percent: 30        # only start a report's videos while NotebookLM's five-hour usage
+                               # (`notebooklm usage`) is below this; explainer + short cost ~70%
   notebooklm_profile: null     # notebooklm-py profile name (use a dedicated Google account)
 
 llm:
@@ -67,3 +82,4 @@ storage:
   runs_dir: data/runs
   state_db: data/state.db
   status_file: data/report_status.csv   # one row per report, updated at each step
+  dashboard_file: data/dashboard.html   # job runs + report status; `python -m e2v.pipeline dashboard`

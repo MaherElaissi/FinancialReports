@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 .venv/
 data/report_status.csv
+data/dashboard.html
+data/logs/
+data/run.lock
+data/checks.json

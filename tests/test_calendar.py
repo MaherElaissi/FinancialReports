@@ -4,9 +4,11 @@ from pathlib import Path
 from e2v.calendar_te import parse_calendar, parse_money
 from e2v.calendar_yahoo import parse_yahoo
 from e2v.collector import score_link
-from e2v.selector import select_companies
+from e2v.selector import qualifies
 
 HTML = (Path(__file__).parent / "te_sample.html").read_text(encoding="utf-8")
+SEL = {"window": "month", "lookahead_days": 7, "max_companies_per_run": 1, "max_attempts": 3,
+       "min_importance": 3, "min_market_cap": 1e10, "symbol_suffix": ":CN"}
 
 
 def test_parse_money():
@@ -15,15 +17,13 @@ def test_parse_money():
     assert parse_money(None) is None
 
 
-def test_parse_calendar_and_select():
+def test_parse_calendar_and_qualifies():
     day = dt.date(2026, 12, 4)
     events = parse_calendar(HTML, today=day)
     assert len(events) > 5
     na = next(e for e in events if e.symbol == "NA:CN")
     assert na.date == day and na.ticker == "NA" and na.session == "AM" and na.importance == 3
-    sel = {"max_companies_per_run": 2, "min_importance": 3, "min_market_cap": 1e10, "symbol_suffix": ":CN"}
-    picks = select_companies(events, day, sel, None, set())
-    assert [p.ticker for p in picks] == ["NA"]
+    assert [e.ticker for e in events if e.date == day and qualifies(e, SEL)] == ["NA"]
 
 
 def test_score_link():
@@ -34,55 +34,232 @@ def test_score_link():
     assert good > other_q > bad
 
 
-def test_select_month_window_skips_future_and_picked():
-    day = dt.date(2026, 12, 4)
-    events = parse_calendar(HTML, today=day)
-    sel = {"window": "month", "max_companies_per_run": 10, "min_importance": 3,
-           "min_market_cap": 1e10, "symbol_suffix": ":CN"}
-    picks = select_companies(events, day, sel, None, set())
-    # Dec 2-4 big banks, biggest first; DOL (Dec 10, future) is not picked
-    assert [p.ticker for p in picks] == ["RY", "TD", "BMO", "BNS", "CM", "NA"]
-    picked = {"RY|2026-12-03|Q4", "TD|2026-12-03|Q4"}
-    picks = select_companies(events, day, sel, None, picked)
-    assert [p.ticker for p in picks][:2] == ["BMO", "BNS"]
+# ---------------------------------------------------------------- status-driven runs
+
+def _cfg(tmp_path, **sel):
+    from e2v.config import load_config
+
+    cfg = load_config(None)
+    cfg["selection"] = {**SEL, **sel}
+    cfg["storage"] = {"runs_dir": str(tmp_path / "runs"), "state_db": str(tmp_path / "state.db"),
+                      "status_file": str(tmp_path / "status.csv")}
+    cfg["notify"] = {"method": "none"}
+    cfg["video"] = {**cfg["video"], "max_usage_percent": None}  # no live NotebookLM call
+    return cfg
 
 
-def test_session_filter_only_applies_to_today():
-    day = dt.date(2026, 12, 4)
+def _synced(tmp_path, monkeypatch, day, **sel):
+    from e2v import pipeline
+
     events = parse_calendar(HTML, today=day)
-    sel = {"window": "month", "max_companies_per_run": 10, "min_importance": 3,
-           "min_market_cap": 1e10, "symbol_suffix": ":CN"}
-    # PM run: earlier days are all eligible, but today's AM company (NA) is excluded.
-    pm = [p.ticker for p in select_companies(events, day, sel, "PM", set())]
+    monkeypatch.setattr(pipeline, "fetch_events", lambda cfg, d, until=None: events)
+    cfg = _cfg(tmp_path, **sel)
+    status = pipeline._status(cfg)
+    pipeline.sync_calendar(cfg, day, status)
+    return cfg, status
+
+
+def _args(**kw):
+    from e2v import pipeline
+
+    base = {"date": "2026-12-04", "session": None, "ticker": None, "first": False, "label": None,
+            "dry_run": False}
+    return pipeline.argparse.Namespace(**{**base, **kw})
+
+
+def test_sync_adds_window_and_lookahead(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    rows = {r["key"]: r for r in status.rows()}
+    # $1B+ only. DOL (Dec 10) is inside the 7-day lookahead: added, but waits for its date.
+    assert rows["DOL|2026-12-10"]["stage"] == "scheduled"
+    assert rows["NA|2026-12-04"]["stage"] == "pending" and rows["NA|2026-12-04"]["session"] == "AM"
+    due = [r["key"].split("|")[0] for r in pipeline.queue(cfg, day, None, status)]
+    assert due == ["RY", "TD", "BMO", "BNS", "CM", "NA"]  # biggest first
+    # A second sync keeps the progress of existing rows.
+    status.update("RY|2026-12-03", stage="notebook")
+    pipeline.sync_calendar(cfg, day, status)
+    assert status.get("RY|2026-12-03")["stage"] == "notebook"
+    # Reports already under way come first; finished ones drop out.
+    status.update("TD|2026-12-03", stage="done")
+    status.update("NA|2026-12-04", stage="ready")
+    due = [r["key"].split("|")[0] for r in pipeline.queue(cfg, day, None, status)]
+    assert due[:2] == ["RY", "NA"] and "TD" not in due
+    # On its date DOL becomes due.
+    assert "DOL|2026-12-10" in [r["key"] for r in pipeline.queue(cfg, dt.date(2026, 12, 10),
+                                                                 None, status)]
+
+
+def test_session_filter_only_applies_to_today(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    # PM run: earlier days are all due, but today's AM company (NA) is not.
+    pm = [r["key"].split("|")[0] for r in pipeline.queue(cfg, day, "PM", status)]
     assert "NA" not in pm and "RY" in pm
 
 
-def test_state_picked_keys(tmp_path):
+def test_state_rekeys_and_keeps_ids(tmp_path):
+    import sqlite3
     from e2v.state import State
+
+    db = sqlite3.connect(tmp_path / "state.db")
+    db.execute("CREATE TABLE runs (key TEXT PRIMARY KEY, ticker TEXT, report_date TEXT, "
+               "status TEXT, notebook_id TEXT, uploads TEXT DEFAULT '{}', error TEXT, "
+               "updated_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    db.execute("INSERT INTO runs(key, notebook_id, uploads) VALUES (?, ?, ?)",
+               ("RY|2026-12-03|None", "nb1", '{"explainer": "abc"}'))
+    db.commit()
+    db.close()
     s = State(tmp_path / "state.db")
-    s.upsert("A|2026-12-01|Q4", status="done")
-    s.upsert("B|2026-12-01|Q4", status="failed")
-    s.upsert("C|2026-12-01|Q4", status="dry-run")
-    s.upsert("D|2026-12-01|Q4", status="running")
-    assert s.picked_keys() == {"A|2026-12-01|Q4", "B|2026-12-01|Q4"}
+    assert s.get("RY|2026-12-03")["notebook_id"] == "nb1"
+    assert s.uploads("RY|2026-12-03") == {"explainer": "abc"}
+    s.upsert("RY|2026-12-03", tasks={"SHORT": "t1"})
+    assert s.get("RY|2026-12-03")["tasks"] == {"SHORT": "t1"}
 
 
-def test_run_first_picks_first_calendar_row(monkeypatch):
+def test_run_uploads_ready_videos_beyond_the_budget(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    cfg, status = _synced(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    # TD has both videos: it only needs uploading, which does not use the budget (1) that
+    # goes to RY, the biggest report still needing videos.
+    td_dir = tmp_path / "runs" / "2026-12-03_TD"
+    td_dir.mkdir(parents=True)
+    (td_dir / "explainer.mp4").write_bytes(b"x")
+    (td_dir / "short.mp4").write_bytes(b"x")
+    status.update("BMO|2026-12-03", stage="done")
+    done = []
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
+    assert pipeline.cmd_run(cfg, _args()) == 0
+    assert done == ["RY|2026-12-03", "TD|2026-12-03"]
+
+
+def test_failures_retry_then_give_up(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day, max_attempts=2)
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+
+    def boom(row, *a, **k):
+        raise RuntimeError("no PDFs yet")
+    monkeypatch.setattr(pipeline, "process_report", boom)
+    assert pipeline.cmd_run(cfg, _args()) == 1
+    ry = status.get("RY|2026-12-03")
+    assert ry["attempts"] == "1" and ry["stage"] == "pending" and ry["last_error"] == "no PDFs yet"
+    pipeline.cmd_run(cfg, _args())
+    assert status.get("RY|2026-12-03")["stage"] == "failed"
+    assert "RY|2026-12-03" not in [r["key"] for r in pipeline.queue(cfg, day, None, status)]
+    # --ticker retries a report that was given up on
+    seen = []
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: seen.append(row["key"]))
+    assert pipeline.cmd_run(cfg, _args(ticker="RY")) == 0
+    assert seen == ["RY|2026-12-03"] and status.get("RY|2026-12-03")["attempts"] == "0"
+
+
+def test_process_report_resumes(tmp_path, monkeypatch):
+    """Documents, the notebook and finished videos of an earlier run are reused, not redone."""
+    import json
+    from e2v import pipeline
+    from e2v import videogen_notebooklm as vg
+    from e2v.state import State
+
+    cfg = _cfg(tmp_path)
+    status, state = pipeline._status(cfg), State(tmp_path / "state.db")
+    key = "RY|2026-12-03"
+    status.update(key, symbol="RY.TO", company="Royal Bank of Canada", earnings_date="2026-12-03",
+                  stage="notebook", notebook_url="https://notebooklm.google.com/notebook/nb1")
+    run_dir = tmp_path / "runs" / "2026-12-03_RY"
+    run_dir.mkdir(parents=True)
+    (run_dir / "sources.json").write_text(json.dumps(
+        {"ir_url": "https://rbc.com/ir", "pdfs": ["a.pdf"], "pdf_urls": [], "news": [],
+         "quarter": "Q4", "year": 2026}), encoding="utf-8")
+    (run_dir / "explainer.mp4").write_bytes(b"x")
+    state.upsert(key, tasks={"SHORT": "t9"})
+
+    def no_docs(*a):
+        raise AssertionError("documents collected again")
+    monkeypatch.setattr(pipeline.collector, "collect_documents", no_docs)
+    calls = {}
+
+    def fake_generate(title, pdfs, urls, prompt, vcfg, out_dir, formats, notebook_id, tasks,
+                      want_facts, on_status, on_save):
+        calls.update(formats=formats, notebook_id=notebook_id, tasks=tasks)
+        (out_dir / "short.mp4").write_bytes(b"x")
+        return vg.VideoResult(notebook_id=notebook_id)
+    monkeypatch.setattr(vg, "generate_videos", lambda *a, **k: fake_generate(*a, **k))
+    uploaded = []
+    monkeypatch.setattr(pipeline.video_tools, "ensure_vertical", lambda p: p)
+    monkeypatch.setattr(pipeline.youtube, "get_service", lambda *a: None)
+    monkeypatch.setattr(pipeline.youtube, "check_channel", lambda *a: None)
+    monkeypatch.setattr(pipeline.youtube, "upload_video",
+                        lambda svc, path, meta, y: uploaded.append(path.name) or f"id{len(uploaded)}")
+
+    pipeline.process_report(status.get(key), cfg, state, status, dry_run=False)
+    assert calls == {"formats": ["SHORT"], "notebook_id": "nb1", "tasks": {"SHORT": "t9"}}
+    assert uploaded == ["explainer.mp4", "short.mp4"]
+    row = status.get(key)
+    assert row["stage"] == "done" and row["youtube_short"] == "https://youtube.com/shorts/id2"
+    # Run it again (e.g. the stage was reset by hand): nothing is generated or uploaded twice.
+    status.update(key, stage="pending")
+    assert pipeline.process_report(status.get(key), cfg, state, status, dry_run=False) is None
+    assert uploaded == ["explainer.mp4", "short.mp4"] and status.get(key)["stage"] == "done"
+
+
+def test_notebooklm_limits(tmp_path, monkeypatch):
+    """Max 2 reports a day, and only while NotebookLM usage is under 30%."""
+    from e2v import pipeline
+    from e2v import videogen_notebooklm as vg
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day, max_companies_per_run=5,
+                          max_companies_per_day=2)
+    cfg["video"]["max_usage_percent"] = 30
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    usage = {"used": 10.0}
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+        used_percent=usage["used"], weekly_used_percent=5, resets_at=dt.datetime(2026, 12, 4, 15, 0),
+        video_cost_percent=73, sufficient=True))
+    done = []
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
+    assert pipeline.cmd_run(cfg, _args()) == 0
+    assert done == ["RY|2026-12-03", "TD|2026-12-03"]  # daily limit reached
+    assert "max_companies_per_day" in status.get("BMO|2026-12-02")["last_error"]
+    # Same day, later run: RY resumes (already counted), nothing new starts.
+    done.clear()
+    pipeline.cmd_run(cfg, _args())
+    assert done == ["RY|2026-12-03", "TD|2026-12-03"]
+    # Next day: usage too high -> wait.
+    done.clear()
+    usage["used"] = 45.0
+    pipeline.cmd_run(cfg, _args(date="2026-12-05"))
+    assert "RY|2026-12-03" not in done and "BMO|2026-12-02" not in done
+    assert "usage is 45%" in status.get("BMO|2026-12-02")["last_error"]
+    # A report whose videos are already generating does not need quota.
+    pipeline.State(tmp_path / "state.db").upsert("BMO|2026-12-02",
+                                                 tasks={"EXPLAINER": "t1", "SHORT": "t2"})
+    pipeline.cmd_run(cfg, _args(date="2026-12-05"))
+    assert "BMO|2026-12-02" in done
+
+
+def test_run_first_picks_first_calendar_row(tmp_path, monkeypatch):
     from e2v import pipeline
 
     events = parse_calendar(HTML, today=dt.date(2026, 12, 4))
     processed = []
-    monkeypatch.setattr(pipeline, "fetch_events", lambda cfg, day: events)
-    monkeypatch.setattr(pipeline, "process_company",
-                        lambda event, cfg, state, dry_run: processed.append(event) or "ok")
-    monkeypatch.setattr(pipeline.notify, "notify", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "State", lambda path: type("S", (), {"picked_keys": lambda self: set()})())
-    cfg = pipeline.load_config(None)
-    args = pipeline.argparse.Namespace(date="2026-12-04", session=None, ticker=None, first=True,
-                                       dry_run=True)
-    assert pipeline.cmd_run(cfg, args) == 0
-    assert processed == [events[0]]
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: events)
+    monkeypatch.setattr(pipeline, "process_report",
+                        lambda row, *a, **k: processed.append(row["key"]) or "ok")
+    assert pipeline.cmd_run(_cfg(tmp_path), _args(first=True, dry_run=True)) == 0
+    assert processed == [f"{events[0].ticker}|{events[0].date}"]
 
+
+# ---------------------------------------------------------------- calendars, documents, metadata
 
 def test_parse_yahoo():
     day = dt.date(2026, 12, 3)
@@ -118,6 +295,9 @@ def test_fetch_events_merges_te_first(monkeypatch):
     added = [e.ticker for e in events[len(te):]]
     assert "RY" not in added and "TD" not in added  # already on Trading Economics that day
     assert "DOO" in added or any(e.ticker == "DOO" and e.date == day for e in te)
+    asked.clear()
+    pipeline.fetch_events(cfg, day, until=day + dt.timedelta(days=7))
+    assert asked == [day + dt.timedelta(n) for n in (0, 1, 4, 5, 6, 7)]  # weekdays only
 
 
 def _ry(fiscal=None, fiscal_year=None):
@@ -139,6 +319,31 @@ def test_infer_period_from_pdf_links():
     assert infer_period(_ry("Q3", 2027), urls) == ("Q3", 2027)  # calendar data wins
 
 
+RBC_HTML = """
+<a href="/pdf/2026q3release.pdf">View</a><a href="/pdf/2026q4release.pdf">View</a>
+<a href="/pdf/2026q4speech.pdf">View</a><a href="/pdf/2026q3_report.pdf">View</a>
+<a href="/pdf/ar_2026_e.pdf">View Annual Report</a><a href="/pdf/ar_2025_e.pdf">View Annual Report</a>
+<a href="/pdf/2026q4slides.pdf">View</a><a href="/pdf/2026q4pillar3.pdf">View</a>
+<a href="/pdf/irdeck2026q4.pdf">Read the Presentation</a>
+<a href="/pdf/2026q4release-fr.pdf">Voir</a><a href="/pdf/2026-proxy-circular.pdf">Proxy</a>
+"""
+
+
+def test_find_period_links_takes_every_document_of_the_quarter():
+    from e2v.collector import find_period_links, link_period
+
+    assert link_period("https://x.com/Q4-F26-report.pdf") == (2026, "Q4")
+    assert link_period("https://x.com/a.pdf", "Fourth Quarter 2026 Results") == (2026, "Q4")
+    base, day = "https://www.rbc.com/ir/", dt.date(2026, 12, 3)
+    period, links = find_period_links(RBC_HTML, base, None, None, day)  # latest on the page
+    names = sorted(u.rsplit("/", 1)[1] for u in links)
+    assert period == (2026, "Q4")
+    assert names == sorted(["2026q4release.pdf", "2026q4speech.pdf", "ar_2026_e.pdf",
+                            "2026q4slides.pdf", "2026q4pillar3.pdf", "irdeck2026q4.pdf"])
+    period, links = find_period_links(RBC_HTML, base, "Q3", 2026, day)
+    assert period == (2026, "Q3") and len(links) == 2  # no annual report for Q3
+
+
 def test_youtube_metadata_templates():
     from e2v import metadata
     from e2v.config import load_config
@@ -157,12 +362,103 @@ def test_report_status_csv(tmp_path):
     import csv
     from e2v.report_status import COLUMNS, ReportStatus
 
-    s = ReportStatus(tmp_path / "status.csv")
-    s.update("RY|2026-12-03|None", symbol="RY.TO", pdfs_found=1)
-    s.update("TD|2026-12-03|None", symbol="TD.TO")
-    s.update("RY|2026-12-03|None", explainer_status="done", last_error=None)
-    with open(tmp_path / "status.csv", encoding="utf-8-sig", newline="") as fh:
+    path = tmp_path / "status.csv"
+    # An old-format key and a row added by hand (no key) are both understood.
+    path.write_text("key,symbol,earnings_date,youtube_short\n"
+                    "RY|2026-12-03|None,RY.TO,2026-12-03,https://youtube.com/shorts/x\n"
+                    ",RCI-B.TO,2026-12-05,\n", encoding="utf-8")
+    s = ReportStatus(path)
+    assert [r["key"] for r in s.rows()] == ["RY|2026-12-03", "RCI.B|2026-12-05"]
+    s.update("RY|2026-12-03", pdfs_found=1)
+    s.update("TD|2026-12-03", symbol="TD.TO", earnings_date="2026-12-03")
+    s.update("RY|2026-12-03", explainer_status="done", last_error=None)
+    with open(path, encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.DictReader(fh))
     assert list(rows[0]) == ["key", *COLUMNS]
-    assert [r["symbol"] for r in rows] == ["RY.TO", "TD.TO"]
+    assert [r["symbol"] for r in rows] == ["RY.TO", "RCI-B.TO", "TD.TO"]
     assert rows[0]["pdfs_found"] == "1" and rows[0]["explainer_status"] == "done"
+    assert rows[0]["youtube_short"] == "https://youtube.com/shorts/x"
+    s.remove("TD|2026-12-03")
+    assert [r["key"] for r in s.rows()] == ["RY|2026-12-03", "RCI.B|2026-12-05"]
+
+
+def test_runs_are_recorded_on_the_dashboard(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    cfg, status = _synced(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    status.update("RY|2026-12-03", stage="done", youtube_explainer="https://youtu.be/abc",
+                  notebook_url="https://notebooklm.google.com/notebook/nb1")
+    status.update("TD|2026-12-03", last_error="waiting: NotebookLM usage is 53%")
+
+    def fake(row, *a, **k):
+        if row["key"].startswith("TD"):
+            raise RuntimeError("no PDFs <yet>")
+        return "ok\nhttps://youtu.be/xyz"
+    monkeypatch.setattr(pipeline, "process_report", fake)
+    assert pipeline.cmd_run(cfg, _args(session="AM")) == 1
+    job = pipeline.State(tmp_path / "state.db").jobs()[0]
+    assert job["command"] == "run --date 2026-12-04 --session AM" and job["result"] == "errors"
+    outcomes = {n["key"]: n["outcome"] for n in job["notes"]}
+    assert outcomes["TD|2026-12-03"].startswith("error: attempt 1/3")
+    page = (tmp_path / "dashboard.html").read_text(encoding="utf-8")
+    assert "Royal Bank of Canada" in page and "https://youtu.be/abc" in page
+    assert "no PDFs &lt;yet&gt;" in page and "<yet>" not in page  # escaped
+    assert "run --date 2026-12-04 --session AM" in page and "Published" in page
+
+
+def test_retry_is_scheduled_when_usage_resets(tmp_path, monkeypatch):
+    from e2v import pipeline, scheduler
+    from e2v import videogen_notebooklm as vg
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    cfg["video"]["max_usage_percent"] = 30
+    state = pipeline.State(tmp_path / "state.db")
+    job = pipeline.Job(cfg, state, "run")
+    usage = {"used": 53.0}
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+        used_percent=usage["used"], weekly_used_percent=3, resets_at=dt.datetime(2026, 12, 4, 13, 9),
+        video_cost_percent=73, sufficient=True))
+    scheduled = []
+    monkeypatch.setattr(scheduler, "schedule_retry", lambda at: scheduled.append(at) or True)
+
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    assert scheduled == [dt.datetime(2026, 12, 4, 13, 14)]
+    assert "Next run scheduled for Fri Dec 4, 13:14" in state.jobs(1)[0]["notes"][-1]["outcome"]
+    # Usage already fine: the regular runs pick the reports up, no extra task.
+    usage["used"] = 10.0
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    # Daily limit reached: nothing until tomorrow's AM run.
+    usage["used"] = 80.0
+    state.upsert("RY|2026-12-03", generation_day=str(day))
+    state.upsert("TD|2026-12-03", generation_day=str(day))
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    assert len(scheduled) == 1
+
+
+def test_runs_without_session_wait_for_todays_release(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    early = [r["key"] for r in pipeline.queue(cfg, day, None, status, dt.datetime(2026, 12, 4, 4, 14))]
+    later = [r["key"] for r in pipeline.queue(cfg, day, None, status, dt.datetime(2026, 12, 4, 9, 0))]
+    assert "NA|2026-12-04" not in early and "RY|2026-12-03" in early  # NA (AM) not out at 04:14
+    assert "NA|2026-12-04" in later
+
+
+def test_only_one_run_at_a_time(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    cfg, status = _synced(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: None)
+    held = pipeline._lock(cfg)  # another run is going
+    assert held is not None and pipeline._lock(cfg) is None
+    assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
+    job = pipeline.State(tmp_path / "state.db").jobs(1)[0]
+    assert job["result"] == "skipped" and job["command"].endswith("--label Every5h")
+    held.close()  # that run ended: the next one works
+    assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
+    assert pipeline.State(tmp_path / "state.db").jobs(1)[0]["result"] != "skipped"
