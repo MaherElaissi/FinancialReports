@@ -693,7 +693,11 @@ def main(argv: list[str] | None = None) -> int:
     ck = sub.add_parser("check", help="test the connection to NotebookLM, Gemini and YouTube")
     ck.add_argument("only", nargs="*", type=str.lower, metavar="notebooklm|gemini|youtube",
                     help="only these services (default: all)")
-    sub.add_parser("dashboard", help="rebuild data/dashboard.html and open it in the browser")
+    db = sub.add_parser("dashboard", help="open the dashboard (local server, so its "
+                                          "'Check connections' button works)")
+    db.add_argument("--port", type=int, default=8765)
+    db.add_argument("--file", action="store_true",
+                    help="only rebuild data/dashboard.html and open the file, no server")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -705,6 +709,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "sync":
         return cmd_sync(cfg, args)
+    if args.cmd == "dashboard" and not args.file:
+        from .serve import serve
+
+        return serve(cfg, args.port)
     if args.cmd == "dashboard":
         path = dashboard.write(cfg)
         if not path:

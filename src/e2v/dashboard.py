@@ -100,7 +100,26 @@ def _log_link(job: dict, logs_dir: Path) -> str:
     return _link(f"logs/{name}", "log") if (logs_dir / name).exists() else ""
 
 
-def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime) -> str:
+def _checks_html(checks: dict[str, dict]) -> str:
+    """One row per service from data/checks.json (the last `check`, CLI or button)."""
+    out = []
+    for name in ("NotebookLM", "Gemini", "YouTube"):
+        c = checks.get(name)
+        if not c:
+            out.append(f'<tr><td class="co">{name}</td><td>{_badge("Not checked", "muted")}</td>'
+                       f'<td class="dim">-</td><td></td></tr>')
+            continue
+        fix = f'<div class="dim">Fix: {_e(c.get("fix"))}</div>' if c.get("fix") else ""
+        out.append(
+            f'<tr><td class="co">{name}</td>'
+            f'<td>{_badge("OK", "ok") if c.get("ok") else _badge("Failed", "bad")}</td>'
+            f'<td><div class="{"" if c.get("ok") else "bad-text"}">{_e(c.get("detail"))}</div>{fix}</td>'
+            f'<td class="dim">{_e(_when(c.get("at")))}</td></tr>')
+    return "".join(out)
+
+
+def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
+           checks: dict[str, dict] | None = None) -> str:
     rows = sorted(rows, key=lambda r: r.get("earnings_date") or "", reverse=True)
     counts: dict[str, int] = {}
     for r in rows:
@@ -184,17 +203,25 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime)
     jobs_html = "".join(job_rows) or '<tr><td colspan="6" class="empty">No runs yet</td></tr>'
 
     return PAGE.format(now=_e(f"{now:%a %b} {now.day}, {now:%H:%M}"), tiles=tiles_html,
-                       filters=filter_html, reports=reports_html, jobs=jobs_html)
+                       filters=filter_html, reports=reports_html, jobs=jobs_html,
+                       checks=_checks_html(checks or {}))
+
+
+def page_path(cfg) -> Path:
+    state_db = cfg.path(cfg.storage.state_db)
+    return cfg.path(cfg.storage.get("dashboard_file") or state_db.parent / "dashboard.html")
 
 
 def write(cfg) -> Path | None:
     """Regenerate the dashboard. Never fails the pipeline."""
-    state_db = cfg.path(cfg.storage.state_db)
-    path = cfg.path(cfg.storage.get("dashboard_file") or state_db.parent / "dashboard.html")
+    from .check import load_results
+
+    path = page_path(cfg)
     try:
         status = ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
-        state = State(state_db)
-        page = render(status.rows(), state.jobs(40), path.parent / "logs", dt.datetime.now())
+        state = State(cfg.path(cfg.storage.state_db))
+        page = render(status.rows(), state.jobs(40), path.parent / "logs", dt.datetime.now(),
+                      load_results(cfg))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(page, encoding="utf-8")
         return path
@@ -259,10 +286,23 @@ code {{ font-size: 12px; }}
 .filters .n {{ opacity: .6; }}
 ul.notes {{ margin: 0; padding: 0; list-style: none; }} ul.notes li {{ margin: 2px 0; }}
 .empty {{ color: var(--dim); text-align: center; padding: 24px; }}
+.section-head {{ display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 32px 0 12px; }}
+.section-head h2 {{ margin: 0; }}
+.btn {{ border: 1px solid var(--accent); background: var(--accent); color: var(--bg); border-radius: 8px;
+  padding: 6px 14px; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }}
+.btn:disabled {{ opacity: .6; cursor: progress; }}
+#check-msg {{ font-size: 12px; margin-right: auto; margin-left: 12px; }}
 </style></head>
 <body><main>
 <header><h1>Financial Reports</h1><span class="dim">Updated {now} · reloads every minute</span></header>
 <section class="tiles">{tiles}</section>
+
+<div class="section-head"><h2>Connections</h2><span id="check-msg" class="dim"></span>
+<button class="btn" id="check-btn" type="button">Check connections</button></div>
+<div class="card"><table>
+<thead><tr><th>Service</th><th>Status</th><th>Details</th><th>Checked</th></tr></thead>
+<tbody>{checks}</tbody></table></div>
 
 <h2>Reports</h2>
 <div class="filters">{filters}</div>
@@ -290,6 +330,27 @@ document.querySelectorAll(".filters button").forEach(b => b.addEventListener("cl
 let saved = "all";
 try {{ saved = localStorage.getItem(KEY) || "all"; }} catch (e) {{}}
 if (document.querySelector(`.filters button[data-f="${{saved}}"]`)) apply(saved);
+
+const btn = document.getElementById("check-btn"), msg = document.getElementById("check-msg");
+btn.addEventListener("click", async () => {{
+  if (!location.protocol.startsWith("http")) {{
+    msg.textContent = "The button needs the dashboard server: run python -m e2v.pipeline dashboard "
+      + "(or python -m e2v.pipeline check in a terminal).";
+    msg.className = "bad-text";
+    return;
+  }}
+  btn.disabled = true; msg.className = "dim";
+  msg.textContent = "Checking NotebookLM, Gemini and YouTube… (about 10 s)";
+  try {{
+    const r = await fetch("/api/check", {{ method: "POST", headers: {{ "X-E2V-Check": "1" }} }});
+    if (!r.ok) throw new Error(r.status === 409 ? "a check is already running" : "HTTP " + r.status);
+    location.reload();
+  }} catch (e) {{
+    msg.textContent = "Check could not run: " + e.message
+      + (e instanceof TypeError ? " (is the dashboard server still running?)" : "");
+    msg.className = "bad-text"; btn.disabled = false;
+  }}
+}});
 </script>
 </body></html>
 """

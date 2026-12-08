@@ -92,7 +92,7 @@ OK    YouTube    channel 'Financial Reports' (UC...)
 - **Gemini**: a Google Search grounded request, the kind used for news links and IR page discovery. If only that fails, the message says the key itself still works.
 - **YouTube**: the token is valid (refreshed if needed) and belongs to `youtube.channel_name`.
 
-Each `FAIL` line says how to fix it. The command exits 1 if anything failed. Check only some services with `check gemini youtube`, and add `-v` (`python -m e2v.pipeline -v check`) to see the requests and full errors.
+Each `FAIL` line says how to fix it. The command exits 1 if anything failed. Check only some services with `check gemini youtube`, and add `-v` (`python -m e2v.pipeline -v check`) to see the requests and full errors. The results are also shown in the dashboard's **Connections** panel, which has a **Check connections** button (see Dashboard below).
 
 ### Try one report first
 
@@ -132,7 +132,9 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 python -m e2v.pipeline dashboard
 ```
 
-Opens `data/dashboard.html`: when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live. Bookmark it once; it's a plain file, no server needed.
+Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
+
+**Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
 
 ## 4. Schedule it
 
