@@ -46,7 +46,7 @@ youtube:
   contains_synthetic_media: true
   notify_subscribers: true
   playlist_id: ""              # optional playlist to add videos to
-  channel_name: ""             # used in descriptions
+  channel_name: "Financial Reports"  # uploads are refused if the auth-youtube login is for another channel
   # Placeholders: {company} {symbol} (RY.TO) {ticker} (RY) {quarter} (Q4) {year} (2026) {date}
   # Shorts get " #Shorts" appended to the title. Sources, disclaimer and hashtags are added
   # after the description.

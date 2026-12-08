@@ -8,6 +8,7 @@ Usage (from project root, with PYTHONPATH=src or `pip install -e .`):
     python -m e2v.pipeline run --dry-run            # everything except the YouTube upload
     python -m e2v.pipeline run --ticker NA --date 2026-12-04   # force one company
     python -m e2v.pipeline run --first --dry-run    # test: first company listed on the calendar
+    python -m e2v.pipeline upload --ticker RY --date 2026-12-03   # upload videos already in data/runs
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import traceback
 from zoneinfo import ZoneInfo
 
 from . import collector, llm, metadata, notify, video_tools, youtube
-from .calendar_te import fetch_calendar
+from .calendar_te import EarningsEvent, fetch_calendar
 from .calendar_yahoo import fetch_yahoo
 from .config import load_config
 from .report_status import ReportStatus
@@ -122,15 +123,29 @@ def process_company(event, cfg, state: State, dry_run: bool) -> str:
     state.upsert(key, notebook_id=result.notebook_id)
 
     # 3) Metadata + upload
+    lines = upload_videos(event, key, result.videos, sources, quarter, year, cfg, state, status,
+                          dry_run)
+    state.upsert(key, status="dry-run" if dry_run else "done")
+    notebook = f"Notebook: https://notebooklm.google.com/notebook/{result.notebook_id}"
+    return f"{event.name} ({event.ticker}) {period}\n{notebook}\n\n" + "\n\n".join(lines)
+
+
+def upload_videos(event, key: str, videos: dict, sources: list[str], quarter: str | None,
+                  year: int, cfg, state: State, status: ReportStatus, dry_run: bool) -> list[str]:
+    """Build metadata for each video (format -> mp4) and upload it once. Returns summary lines."""
+    run_dir = cfg.path(cfg.storage.runs_dir) / f"{event.date}_{event.ticker}"
     plan = []
-    if "EXPLAINER" in result.videos:
-        plan.append(("explainer", result.videos["EXPLAINER"]))
-    if "SHORT" in result.videos:
-        plan.append(("short", video_tools.ensure_vertical(result.videos["SHORT"])))
+    if "EXPLAINER" in videos:
+        plan.append(("explainer", videos["EXPLAINER"]))
+    if "SHORT" in videos:
+        plan.append(("short", video_tools.ensure_vertical(videos["SHORT"])))
 
     uploads = state.uploads(key)
-    svc = None if dry_run else youtube.get_service(cfg.path(cfg.youtube.client_secrets),
-                                                   cfg.path(cfg.youtube.token_file))
+    svc = None
+    if not dry_run and any(kind not in uploads for kind, _ in plan):
+        svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
+                                  cfg.path(cfg.youtube.token_file))
+        youtube.check_channel(svc, cfg.youtube)
     lines = []
     for kind, path in plan:
         meta = metadata.build_metadata(event, kind, cfg, sources, quarter, year)
@@ -151,10 +166,47 @@ def process_company(event, cfg, state: State, dry_run: bool) -> str:
                else f"https://youtu.be/{uploads[kind]}")
         status.update(key, **{f"youtube_{kind}": url})
         lines.append(f"{kind}: {meta['title']}\n{url}")
+    return lines
 
-    state.upsert(key, status="dry-run" if dry_run else "done")
-    notebook = f"Notebook: https://notebooklm.google.com/notebook/{result.notebook_id}"
-    return f"{event.name} ({event.ticker}) {period}\n{notebook}\n\n" + "\n\n".join(lines)
+
+def cmd_upload(cfg, args) -> int:
+    """Upload the videos of an earlier run (e.g. a dry run) without generating them again."""
+    run_dir = cfg.path(cfg.storage.runs_dir) / f"{args.date}_{args.ticker.upper()}"
+    if not (run_dir / "event.json").exists():
+        log.error("No earlier run in %s", run_dir)
+        return 1
+    data = json.loads((run_dir / "event.json").read_text(encoding="utf-8"))
+    data.pop("ticker", None)
+    data["date"] = dt.date.fromisoformat(data["date"])
+    event = EarningsEvent(**data)
+    key = f"{event.ticker}|{event.date}|{event.fiscal}"
+    videos = {fmt: run_dir / f"{fmt.lower()}.mp4" for fmt in ("EXPLAINER", "SHORT")
+              if (run_dir / f"{fmt.lower()}.mp4").exists()}
+    if not videos:
+        log.error("No explainer.mp4 / short.mp4 in %s", run_dir)
+        return 1
+    # PDF file names carry the period (irdeck2026q4.pdf); the IR page is the listed source.
+    quarter, year = collector.infer_period(event, [p.name for p in sorted(run_dir.glob("*.pdf"))])
+    ir_url = (collector.load_sources(cfg.path(cfg.documents.ir_sources_file))
+              .get(event.ticker) or {}).get("ir_url")
+    state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
+    status.update(key, symbol=event.yahoo_ticker, company=event.name, earnings_date=event.date,
+                  period=f"{quarter} {year}" if quarter else str(year), ir_page=ir_url,
+                  **{f"{fmt.lower()}_status": "done" for fmt in videos})
+    method = cfg.notify.get("method", "none")
+    try:
+        lines = upload_videos(event, key, videos, [ir_url] if ir_url else [], quarter, year, cfg,
+                              state, status, args.dry_run)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Upload failed for %s: %s", event.ticker, exc)
+        status.update(key, last_error=str(exc)[:500])
+        notify.notify(method, f"UPLOAD FAILED: {event.name}", str(exc))
+        return 1
+    if not args.dry_run:
+        state.upsert(key, status="done", error=None)
+        notify.notify(method, f"Published: {event.name}", "\n\n".join(lines))
+    print("\n\n".join(lines))
+    return 0
 
 
 def cmd_run(cfg, args) -> int:
@@ -214,6 +266,10 @@ def main(argv: list[str] | None = None) -> int:
             group.add_argument("--first", action="store_true",
                                help="test: process the first company on the calendar, ignoring "
                                     "date/importance/market-cap filters")
+    up = sub.add_parser("upload", help="upload the videos of an earlier run in data/runs")
+    up.add_argument("--ticker", required=True)
+    up.add_argument("--date", required=True, help="report date YYYY-MM-DD (the run folder's date)")
+    up.add_argument("--dry-run", action="store_true", help="only write the metadata files")
     sub.add_parser("auth-youtube")
     args = p.parse_args(argv)
 
@@ -224,10 +280,17 @@ def main(argv: list[str] | None = None) -> int:
         cmd_calendar(cfg, args)
         return 0
     if args.cmd == "auth-youtube":
-        youtube.get_service(cfg.path(cfg.youtube.client_secrets), cfg.path(cfg.youtube.token_file),
-                            interactive=True)
-        print("YouTube token saved.")
+        svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
+                                  cfg.path(cfg.youtube.token_file), interactive=True)
+        cid, title = youtube.channel(svc)
+        print(f"YouTube token saved for channel '{title}' ({cid}).")
+        expected = cfg.youtube.get("channel_name") or ""
+        if expected and title.casefold() != expected.casefold():
+            print(f"WARNING: config.yaml youtube.channel_name is '{expected}'. Uploads will be "
+                  f"refused until you run auth-youtube again and pick that channel.")
         return 0
+    if args.cmd == "upload":
+        return cmd_upload(cfg, args)
     return cmd_run(cfg, args)
 
 
