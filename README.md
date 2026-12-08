@@ -1,20 +1,20 @@
 # FinancialReports
 
-Daily pipeline: **Trading Economics earnings calendar → pick top TSX company → download quarterly-results PDFs + 2 news links → NotebookLM Explainer + Short → upload to YouTube → notify you.**
+Daily pipeline: **earnings calendars → status file (one row per TSX report) → download every quarterly-results PDF + 2 news links → NotebookLM Explainer + Short → upload to YouTube → notify you.** Every run continues each report where the last run stopped.
 
 ```
 calendar_te.py   parse https://tradingeconomics.com/canada/earnings (plain HTML, no browser needed)
 calendar_yahoo.py parse https://ca.finance.yahoo.com/calendar/earnings (Playwright; merged with the above)
-selector.py      this month up to today (selection.window) + ":CN" + "High Market Impact" star + market cap -> top N
-collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> rank & download PDFs
+selector.py      ":CN" + "High Market Impact" star + market cap -> report goes into the status file
+collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> every PDF of the report's quarter
 llm.py           Gemini + Google Search grounding: news links, IR discovery, JSON metadata
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
 video_tools.py   ffmpeg: make the Short vertical if needed
 metadata.py      YouTube title / description / tags from youtube.*_template in config.yaml (+ sources, disclaimer, #Shorts)
 youtube.py       resumable upload, AI-content flag, optional playlist
 notify.py        ntfy / Telegram / email
-state.py         SQLite: once a company/quarter is done or failed it is never picked again
-report_status.py data/report_status.csv: one row per report (PDFs, notebook link, video + upload status)
+state.py         SQLite copy of notebook / video task / YouTube IDs, so nothing is created or uploaded twice
+report_status.py data/report_status.csv: the job queue, one row per report with its stage
 pipeline.py      CLI that wires everything together
 ```
 
@@ -30,14 +30,14 @@ winget install Gyan.FFmpeg          # ffmpeg + ffprobe on PATH
 copy .env.example .env               # then fill it in
 $env:PYTHONPATH = "src"
 pytest -q                            # parser tests (uses a saved copy of the calendar)
-python -m e2v.pipeline calendar      # live: shows today's companies and what it would pick
+python -m e2v.pipeline calendar      # live: calendars + what the next run would work on
 ```
 
 ## 2. Accounts and keys (one-time)
 
 **Use a dedicated Google account** for NotebookLM. The library is unofficial and uses undocumented APIs.
 
-1. **NotebookLM**: `notebooklm login`, then `notebooklm auth check --test`. Run `notebooklm usage` to see your daily video limits. 1 company/run = 2 videos.
+1. **NotebookLM**: `notebooklm login`, then `notebooklm auth check --test`. Run `notebooklm usage` to see your daily video limits. 1 report = 2 videos.
 2. **Gemini API key** (titles, descriptions, news search): create one at https://aistudio.google.com/apikey and put it in `.env` as `GEMINI_API_KEY`. Search grounding has a small cost per request beyond the free allowance.
 3. **YouTube upload**
    - In Google Cloud Console, create a project, enable **YouTube Data API v3**, configure the OAuth consent screen (External) and create an OAuth client of type **Desktop app**.
@@ -57,7 +57,27 @@ python -m e2v.pipeline run --session AM                                 # real r
 
 Check `data/ir_sources.yaml`. The seeded bank URLs are **unverified**, so open each once in a browser and fix it if needed. Auto-discovered entries get appended with `verified: false`.
 
-A company is saved in `data/state.db` when its run finishes (done or failed) and is not picked again. Dry runs don't count. To retry a failed one: `python -m e2v.pipeline run --ticker TD --date 2026-12-03`. In `calendar` output, `x` marks already-picked companies.
+**Which PDFs are used:** every PDF on the IR page for the report's quarter, e.g. for RBC Q4 2026: `2026q4release`, `2026q4speech`, `2026q4slides`, `irdeck2026q4`, `2026q4strategicupdate`, `2026q4pillar3` and, for a Q4, that year's annual report (`ar_2026_e`). The quarter comes from the calendar, or else is the newest one named on the page; if those PDFs are more than 45 days older than the report date, the results are treated as not posted yet. French versions, proxy circulars, AIF and ESG reports are left out. Up to `documents.max_pdfs_per_company` (12). If no link names a quarter, the older keyword ranking is used.
+
+### How a run decides what to do: `data/report_status.csv`
+
+Each run first **syncs** the calendars: every qualifying report from the start of `selection.window` up to `selection.lookahead_days` (7) ahead gets a row. Future ones are `scheduled`. Then it works through every row whose date has come and that isn't finished, **starting at its first unfinished step**:
+
+| stage | meaning | next run does |
+|---|---|---|
+| `scheduled` | report date still ahead | nothing until the date (today's PM reports wait for the PM run) |
+| `pending` | due, not started | everything |
+| `documents` | collecting PDFs / news | downloads only the PDFs not in `data/runs/<date>_<ticker>/` yet; once `sources.json` is written this step is skipped |
+| `notebook` | notebook / videos in progress | reuses the notebook (adds only missing sources), waits for videos still generating, downloads finished ones, restarts only failed ones |
+| `ready` | videos made but not uploaded (e.g. after `--dry-run`) | uploads them |
+| `uploading` | upload interrupted | uploads only the video(s) not on YouTube yet |
+| `done` / `failed` / `skip` | finished | nothing |
+
+- `max_companies_per_run` limits reports that need **new videos** (NotebookLM quota). Uploading videos that already exist is not limited.
+- A failed run adds 1 to `attempts`; the next run continues from the same stage. After `selection.max_attempts` (3) the row becomes `failed`. Retry it with `python -m e2v.pipeline run --ticker TD --date 2026-12-03`, or clear `stage` and `attempts` in the CSV.
+- You can add a report by hand: a row with `symbol` (e.g. `RY.TO`), `company` and `earnings_date` is enough. Set `stage` to `skip` to leave one out.
+- Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.
+- `python -m e2v.pipeline sync` only updates the CSV and prints what the next run would do.
 
 ## 4. Schedule it
 

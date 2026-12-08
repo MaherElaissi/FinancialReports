@@ -1,4 +1,9 @@
-"""SQLite run state so a company/quarter is never processed (or uploaded) twice."""
+"""SQLite copy of the IDs a resumed run depends on: notebook, video tasks and YouTube uploads.
+
+report_status.csv is the visible job queue, but it can fail to save (e.g. open in Excel).
+These IDs are also written here so a crash or a locked CSV never makes a run create a
+second notebook, start a second video or upload a video twice.
+"""
 from __future__ import annotations
 
 import json
@@ -14,27 +19,35 @@ class State:
             key TEXT PRIMARY KEY, ticker TEXT, report_date TEXT, status TEXT,
             notebook_id TEXT, uploads TEXT DEFAULT '{}', error TEXT,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
+        if "tasks" not in cols:
+            self.db.execute("ALTER TABLE runs ADD COLUMN tasks TEXT DEFAULT '{}'")
+        # Keys used to be TICKER|DATE|FISCAL; they are now TICKER|DATE.
+        for (old,) in self.db.execute("SELECT key FROM runs WHERE key LIKE '%|%|%'").fetchall():
+            new = "|".join(old.split("|")[:2])
+            if self.db.execute("SELECT 1 FROM runs WHERE key=?", (new,)).fetchone():
+                self.db.execute("DELETE FROM runs WHERE key=?", (old,))
+            else:
+                self.db.execute("UPDATE runs SET key=? WHERE key=?", (new, old))
         self.db.commit()
 
-    def done_keys(self) -> set[str]:
-        return {r[0] for r in self.db.execute("SELECT key FROM runs WHERE status='done'")}
-
-    def picked_keys(self) -> set[str]:
-        """Companies that must not be picked again: finished runs, successful or failed.
-
-        'running' (crashed mid-run) and 'dry-run' rows can be picked again.
-        Retry a failed one by hand with `run --ticker X --date YYYY-MM-DD`.
-        """
-        return {r[0] for r in self.db.execute(
-            "SELECT key FROM runs WHERE status IN ('done', 'failed')")}
+    def get(self, key: str) -> dict:
+        cur = self.db.execute("SELECT * FROM runs WHERE key=?", (key,))
+        row = cur.fetchone()
+        if not row:
+            return {"uploads": {}, "tasks": {}}
+        d = dict(zip([c[0] for c in cur.description], row))
+        d["uploads"] = json.loads(d.get("uploads") or "{}")
+        d["tasks"] = json.loads(d.get("tasks") or "{}")
+        return d
 
     def uploads(self, key: str) -> dict:
-        row = self.db.execute("SELECT uploads FROM runs WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row and row[0] else {}
+        return self.get(key)["uploads"]
 
     def upsert(self, key: str, **fields) -> None:
-        if "uploads" in fields:
-            fields["uploads"] = json.dumps(fields["uploads"])
+        for name in ("uploads", "tasks"):
+            if name in fields:
+                fields[name] = json.dumps(fields[name])
         self.db.execute("INSERT OR IGNORE INTO runs(key) VALUES (?)", (key,))
         sets = ", ".join(f"{k}=?" for k in fields) + ", updated_at=CURRENT_TIMESTAMP"
         self.db.execute(f"UPDATE runs SET {sets} WHERE key=?", (*fields.values(), key))

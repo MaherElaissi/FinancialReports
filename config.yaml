@@ -4,17 +4,21 @@ calendar_url: https://tradingeconomics.com/canada/earnings
 yahoo_calendar_url: https://ca.finance.yahoo.com/calendar/earnings?day={date}&offset=0&size=100
 timezone: America/Toronto
 
+# Every run adds the qualifying reports below to data/report_status.csv, then works on each
+# row whose date has come and that is not done yet, continuing where the last run stopped.
 selection:
-  window: month                # month = any report date from the 1st of this month up to today
-                               # (future dates skipped; already-picked companies skipped). today = today only
-  max_companies_per_run: 1     # 1 company = 2 videos (explainer + short)
+  window: month                # calendar lookback: month = from the 1st of this month, today = today only
+  lookahead_days: 7            # also add reports coming up in the next N days (stage "scheduled")
+  max_companies_per_run: 1     # reports that need NEW videos per run (1 report = 2 videos);
+                               # uploading videos that already exist is not limited
+  max_attempts: 3              # failed runs per report before it is marked "failed"
   min_importance: 3            # Trading Economics star level; 3 = "High Market Impact"
   min_market_cap: 10000000000  # CAD/USD as shown on the calendar ($10B)
   symbol_suffix: ":CN"         # Canadian listings only (skips e.g. LULU:US)
 
 documents:
   ir_sources_file: data/ir_sources.yaml
-  max_pdfs_per_company: 4
+  max_pdfs_per_company: 12     # every PDF of the report's quarter (release, report, slides, ...)
   max_pdf_mb: 150              # NotebookLM per-source limit is ~200MB
   extra_web_sources: 2
   exclude_domains:             # paywalled / unscrapable sources NotebookLM can't read

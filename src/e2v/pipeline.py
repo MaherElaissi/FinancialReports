@@ -1,12 +1,21 @@
-"""Daily pipeline: calendar -> pick companies -> docs -> NotebookLM videos -> YouTube -> notify.
+"""Daily pipeline driven by data/report_status.csv (one row per report).
+
+Each run:
+  1. sync  - reads the earnings calendars and adds every qualifying TSX report from the
+             selection window up to `selection.lookahead_days` ahead (stage `scheduled`).
+  2. work  - every row whose earnings date has come and that is not done is picked up at
+             its first unfinished step: documents -> notebook -> videos -> YouTube upload.
+             Nothing finished is redone: downloaded PDFs, the notebook, videos that are
+             generating or downloaded, and uploads are all reused.
 
 Usage (from project root, with PYTHONPATH=src or `pip install -e .`):
-    python -m e2v.pipeline calendar                 # show today's candidates
+    python -m e2v.pipeline calendar                 # calendars + the queue (read-only)
+    python -m e2v.pipeline sync                     # only update report_status.csv
     python -m e2v.pipeline auth-youtube             # one-time OAuth login
     python -m e2v.pipeline run --session AM         # morning run (pre-market releases)
     python -m e2v.pipeline run --session PM         # evening run (after-close releases)
     python -m e2v.pipeline run --dry-run            # everything except the YouTube upload
-    python -m e2v.pipeline run --ticker NA --date 2026-12-04   # force one company
+    python -m e2v.pipeline run --ticker NA --date 2026-12-04   # force one report (also retries)
     python -m e2v.pipeline run --first --dry-run    # test: first company listed on the calendar
     python -m e2v.pipeline upload --ticker RY --date 2026-12-03   # upload videos already in data/runs
 """
@@ -18,28 +27,37 @@ import json
 import logging
 import sys
 import traceback
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import collector, llm, metadata, notify, video_tools, youtube
-from .calendar_te import EarningsEvent, fetch_calendar
+from .calendar_te import EarningsEvent, fetch_calendar, parse_money
 from .calendar_yahoo import fetch_yahoo
 from .config import load_config
-from .report_status import ReportStatus
-from .selector import in_window, select_companies
+from .report_status import (DOCUMENTS, DONE, FAILED, FINISHED, NOTEBOOK, PENDING, READY, SCHEDULED,
+                            SKIP, UPLOADING, ReportStatus, make_key, ticker_of)
+from .selector import qualifies
 from .state import State
 
 log = logging.getLogger("e2v")
+KINDS = {"EXPLAINER": "explainer", "SHORT": "short"}   # NotebookLM format -> file / column name
+STARTED = {DOCUMENTS, NOTEBOOK, READY, UPLOADING}
 
 
 def _today(cfg) -> dt.date:
     return dt.datetime.now(ZoneInfo(cfg.get("timezone", "America/Toronto"))).date()
 
 
-def fetch_events(cfg, day: dt.date) -> list:
+def _window_start(cfg, day: dt.date) -> dt.date:
+    return day.replace(day=1) if cfg.selection.get("window", "today") == "month" else day
+
+
+def fetch_events(cfg, day: dt.date, until: dt.date | None = None) -> list:
     """Trading Economics + Yahoo Finance calendars, merged.
 
     Trading Economics comes first (so `--first` is its first row) and wins when both list
-    the same ticker on the same day. Yahoo is only read for the days in the selection window.
+    the same ticker on the same day. Yahoo is read for each weekday from the start of the
+    selection window up to `until` (default: `day`).
     """
     events = []
     try:
@@ -48,9 +66,9 @@ def fetch_events(cfg, day: dt.date) -> list:
         log.warning("Trading Economics calendar failed: %s", exc)
     yahoo_url = cfg.get("yahoo_calendar_url")
     if yahoo_url:
-        window = cfg.selection.get("window", "today")
-        start = day.replace(day=1) if window == "month" else day
-        days = [start + dt.timedelta(n) for n in range((day - start).days + 1)]
+        start, until = _window_start(cfg, day), until or day
+        days = [start + dt.timedelta(n) for n in range((until - start).days + 1)]
+        days = [d for d in days if d.weekday() < 5 or d == day]
         try:
             seen = {(e.ticker, e.date) for e in events}
             events += [e for e in fetch_yahoo(yahoo_url, days) if (e.ticker, e.date) not in seen]
@@ -61,36 +79,114 @@ def fetch_events(cfg, day: dt.date) -> list:
     return events
 
 
-def cmd_calendar(cfg, args) -> None:
-    day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
-    events = fetch_events(cfg, day)
-    picked = State(cfg.path(cfg.storage.state_db)).picked_keys()
-    print(f"{'date':10} {'sym':9} {'imp':3} {'sess':4} {'mcap':>10} {'fiscal':6} {'src':5} name")
-    for e in sorted(events, key=lambda e: (e.date, -(e.market_cap or 0))):
-        key = f"{e.ticker}|{e.date}|{e.fiscal}"
-        mark = "x" if key in picked else "*" if e.date == day else " "
-        print(f"{mark}{e.date} {e.symbol:9} {e.importance:3} {e.session or '':4} "
-              f"{e.market_cap_text or '':>10} {e.fiscal or '':6} {e.source:5} {e.name}")
-    picks = select_companies(events, day, cfg.selection, args.session, picked)
-    print(f"\n* = today, x = already picked. Window: {cfg.selection.get('window', 'today')}")
-    print("Would pick:", ", ".join(f"{p.name} ({p.ticker})" for p in picks) or "nothing")
-
-
 def _status(cfg) -> ReportStatus:
     return ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
 
 
-def process_company(event, cfg, state: State, dry_run: bool) -> str:
-    key = f"{event.ticker}|{event.date}|{event.fiscal}"
-    status = _status(cfg)
-    run_dir = cfg.path(cfg.storage.runs_dir) / f"{event.date}_{event.ticker}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "event.json").write_text(json.dumps(event.to_dict(), indent=2), encoding="utf-8")
-    state.upsert(key, ticker=event.ticker, report_date=str(event.date), status="running", error=None)
-    status.update(key, symbol=event.yahoo_ticker, company=event.name, earnings_date=event.date,
-                  last_error="")
+def _run_dir(cfg, event: EarningsEvent) -> Path:
+    return cfg.path(cfg.storage.runs_dir) / f"{event.date}_{event.ticker}"
 
-    # 1) Documents
+
+# ---------------------------------------------------------------- status rows <-> events
+
+def _period(event: EarningsEvent) -> str:
+    if not event.fiscal:
+        return ""
+    return f"{event.fiscal} {event.fiscal_year}" if event.fiscal_year else event.fiscal
+
+
+def row_fields(event: EarningsEvent) -> dict:
+    return {"symbol": event.yahoo_ticker, "company": event.name, "earnings_date": event.date,
+            "session": event.session or "", "market_cap": event.market_cap_text or ""}
+
+
+def event_from_row(row: dict) -> EarningsEvent:
+    ticker = ticker_of(row["symbol"])
+    period = (row.get("period") or "").split()
+    fiscal = period[0].upper() if period and period[0].upper() in {"Q1", "Q2", "Q3", "Q4"} else None
+    year = int(period[1]) if fiscal and len(period) > 1 and period[1].isdigit() else None
+    return EarningsEvent(
+        date=dt.date.fromisoformat(row["earnings_date"]), name=row.get("company") or ticker,
+        symbol=f"{ticker}:CN", eps_actual=None, eps_consensus=None, eps_previous=None,
+        revenue_actual=None, revenue_consensus=None, revenue_previous=None,
+        market_cap=parse_money(row.get("market_cap")), market_cap_text=row.get("market_cap"),
+        fiscal=fiscal, session=row.get("session") or None, importance=3, te_url=None,
+        source="status", fiscal_year=year)
+
+
+def _id_from_url(url: str | None) -> str | None:
+    url = (url or "").strip().rstrip("/")
+    return url.rsplit("/", 1)[-1] if url.startswith("http") else None
+
+
+def known_uploads(row: dict, state: State) -> dict:
+    """{explainer|short: YouTube id} from the CSV and the state db (either may be behind)."""
+    ups = {kind: _id_from_url(row.get(f"youtube_{kind}")) for kind in KINDS.values()}
+    return {**{k: v for k, v in ups.items() if v}, **state.get(row["key"])["uploads"]}
+
+
+def missing_videos(cfg, row: dict, state: State) -> list[str]:
+    """Formats with neither an mp4 in the run folder nor a YouTube upload."""
+    event, uploads = event_from_row(row), known_uploads(row, state)
+    run_dir = _run_dir(cfg, event)
+    return [f for f in cfg.video.formats
+            if KINDS[f] not in uploads and not (run_dir / f"{KINDS[f]}.mp4").exists()]
+
+
+def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent]:
+    """Add/refresh a row for every qualifying report from the window start to the lookahead."""
+    until = day + dt.timedelta(days=int(cfg.selection.get("lookahead_days", 7)))
+    events = fetch_events(cfg, day, until)
+    start, rows = _window_start(cfg, day), {r["key"]: r for r in status.rows()}
+    by_ticker: dict[str, EarningsEvent] = {}
+    for e in events:  # Trading Economics first, so it wins a date disagreement with Yahoo
+        if start <= e.date <= until and qualifies(e, cfg.selection):
+            by_ticker.setdefault(e.ticker, e)
+    for e in by_ticker.values():
+        key, fields = make_key(e.ticker, e.date), row_fields(e)
+        row = rows.get(key)
+        if row is None:
+            fields["stage"] = SCHEDULED if e.date > day else PENDING
+            log.info("New report in the queue: %s %s on %s", e.ticker, _period(e), e.date)
+            # A report that moved to another date: drop its old, never-started row.
+            for k, r in rows.items():
+                if (k.split("|")[0] == e.ticker and r.get("stage") == SCHEDULED
+                        and abs((dt.date.fromisoformat(r["earnings_date"]) - e.date).days) <= 30):
+                    log.info("%s moved from %s to %s", e.ticker, r["earnings_date"], e.date)
+                    status.remove(k)
+        if _period(e) and not (row or {}).get("period"):
+            fields["period"] = _period(e)
+        status.update(key, **fields)
+    return events
+
+
+def queue(cfg, day: dt.date, session: str | None, status: ReportStatus) -> list[dict]:
+    """Rows to work on now: due, not finished; reports already under way first."""
+    due = []
+    for row in status.rows():
+        stage = row.get("stage") or PENDING
+        if stage in FINISHED or not row.get("earnings_date"):
+            continue
+        date = dt.date.fromisoformat(row["earnings_date"])
+        if date > day:
+            continue
+        # Today's after-close reports wait for the PM run (and vice versa).
+        if date == day and session and row.get("session") and row["session"].upper() != session:
+            continue
+        due.append(row)
+    due.sort(key=lambda r: (r.get("stage") not in STARTED, -(parse_money(r.get("market_cap")) or 0),
+                            r["earnings_date"]))
+    return due
+
+
+# ---------------------------------------------------------------- one report
+
+def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportStatus) -> dict:
+    """Download the PDFs and find news links once; later runs read them from sources.json."""
+    path = run_dir / "sources.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    status.update(key, stage=DOCUMENTS)
     pdfs, ir_url, pdf_urls = collector.collect_documents(event, cfg, run_dir)
     quarter, year = collector.infer_period(event, pdf_urls)
     period = f"{quarter} {year}" if quarter else str(year)
@@ -106,41 +202,92 @@ def process_company(event, cfg, state: State, dry_run: bool) -> str:
         log.warning("News search failed: %s", exc)
     status.update(key, news_links_found=len(news))
     if not pdfs and not news:
-        raise RuntimeError("No documents or news found - check ir_sources.yaml for this ticker")
-    sources = ([ir_url] if ir_url else []) + news
+        raise RuntimeError("No documents or news found - results not posted yet, or check "
+                           "ir_sources.yaml for this ticker")
+    docs = {"ir_url": ir_url, "pdfs": [p.name for p in pdfs], "pdf_urls": pdf_urls,
+            "news": news, "quarter": quarter, "year": year}
+    path.write_text(json.dumps(docs, indent=2), encoding="utf-8")
+    return docs
 
-    # 2) Videos
-    vcfg = cfg.video
-    prompt = cfg.path(vcfg.prompt_file).read_text(encoding="utf-8").format_map(
-        {"company": event.name, "ticker": event.ticker, "fiscal": quarter or "", "year": year,
-         "date": f"{event.date:%B %d, %Y}"})
-    title = f"{event.name} {period} Earnings Call"
-    from .videogen_notebooklm import generate_videos  # lazy: heavy import
 
-    result = generate_videos(title, pdfs, news, prompt, vcfg, run_dir,
-                             on_status=lambda **fields: status.update(key, **fields))
-    (run_dir / "facts.md").write_text(result.facts or "", encoding="utf-8")
-    state.upsert(key, notebook_id=result.notebook_id)
+def _docs_without_collecting(event: EarningsEvent, cfg, run_dir: Path) -> dict:
+    """Metadata inputs for videos made by an older version that wrote no sources.json."""
+    quarter, year = collector.infer_period(event, [p.name for p in sorted(run_dir.glob("*.pdf"))])
+    ir_url = (collector.load_sources(cfg.path(cfg.documents.ir_sources_file))
+              .get(event.ticker) or {}).get("ir_url")
+    return {"ir_url": ir_url, "pdfs": [], "pdf_urls": [], "news": [], "quarter": quarter,
+            "year": year}
 
-    # 3) Metadata + upload
-    lines = upload_videos(event, key, result.videos, sources, quarter, year, cfg, state, status,
-                          dry_run)
-    state.upsert(key, status="dry-run" if dry_run else "done")
-    notebook = f"Notebook: https://notebooklm.google.com/notebook/{result.notebook_id}"
+
+def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
+                   allow_generate: bool = True) -> str | None:
+    """Take one report from wherever it stopped to uploaded. Returns a summary, or None if
+    there was nothing left to do."""
+    key, event = row["key"], event_from_row(row)
+    run_dir = _run_dir(cfg, event)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    uploads = known_uploads(row, state)
+    if all(KINDS[f] in uploads for f in cfg.video.formats):
+        status.update(key, stage=DONE)
+        return None
+    status.update(key, last_error="")
+    missing = missing_videos(cfg, row, state)
+    if missing and not allow_generate:
+        raise RuntimeError(f"No {', '.join(KINDS[f] for f in missing)}.mp4 in {run_dir}")
+
+    # 1) Documents (only needed while a video still has to be made)
+    if missing or (run_dir / "sources.json").exists():
+        docs = _documents(event, cfg, run_dir, key, status)
+    else:
+        docs = _docs_without_collecting(event, cfg, run_dir)
+    quarter, year = docs["quarter"], docs["year"]
+    period = f"{quarter} {year}" if quarter else str(year)
+    sources = ([docs["ir_url"]] if docs["ir_url"] else []) + docs["news"]
+
+    # 2) Notebook + videos: reuse the notebook and any video already started
+    errors: list[str] = []
+    saved = state.get(key)
+    notebook_id = saved.get("notebook_id") or _id_from_url(row.get("notebook_url"))
+    if missing:
+        status.update(key, stage=NOTEBOOK)
+        vcfg = cfg.video
+        prompt = cfg.path(vcfg.prompt_file).read_text(encoding="utf-8").format_map(
+            {"company": event.name, "ticker": event.ticker, "fiscal": quarter or "", "year": year,
+             "date": f"{event.date:%B %d, %Y}"})
+        from .videogen_notebooklm import generate_videos  # lazy: heavy import
+
+        facts = run_dir / "facts.md"
+        result = generate_videos(
+            f"{event.name} {period} Earnings Call", [run_dir / n for n in docs["pdfs"]],
+            docs["news"], prompt, vcfg, run_dir, formats=missing, notebook_id=notebook_id,
+            tasks=saved["tasks"], want_facts=not facts.exists(),
+            on_status=lambda **fields: status.update(key, **fields),
+            on_save=lambda **ids: state.upsert(key, **ids))
+        notebook_id, errors = result.notebook_id, result.errors
+        if result.facts:
+            facts.write_text(result.facts, encoding="utf-8")
+
+    # 3) Metadata + upload of every video that is not on YouTube yet
+    videos = {f: run_dir / f"{KINDS[f]}.mp4" for f in cfg.video.formats
+              if (run_dir / f"{KINDS[f]}.mp4").exists()}
+    status.update(key, stage=READY if dry_run else UPLOADING)
+    lines = upload_videos(event, key, videos, uploads, sources, quarter, year, cfg, state,
+                          status, dry_run)
+    if errors:  # the videos that did finish are uploaded; the rest is retried next run
+        raise RuntimeError("; ".join(errors))
+    status.update(key, stage=READY if dry_run else DONE)
+    notebook = f"Notebook: https://notebooklm.google.com/notebook/{notebook_id}" if notebook_id else ""
     return f"{event.name} ({event.ticker}) {period}\n{notebook}\n\n" + "\n\n".join(lines)
 
 
-def upload_videos(event, key: str, videos: dict, sources: list[str], quarter: str | None,
-                  year: int, cfg, state: State, status: ReportStatus, dry_run: bool) -> list[str]:
+def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[str],
+                  quarter: str | None, year: int, cfg, state: State, status: ReportStatus,
+                  dry_run: bool) -> list[str]:
     """Build metadata for each video (format -> mp4) and upload it once. Returns summary lines."""
-    run_dir = cfg.path(cfg.storage.runs_dir) / f"{event.date}_{event.ticker}"
-    plan = []
-    if "EXPLAINER" in videos:
-        plan.append(("explainer", videos["EXPLAINER"]))
-    if "SHORT" in videos:
-        plan.append(("short", video_tools.ensure_vertical(videos["SHORT"])))
-
-    uploads = state.uploads(key)
+    run_dir = _run_dir(cfg, event)
+    uploads = dict(uploads)
+    plan = [(KINDS[f], video_tools.ensure_vertical(p) if f == "SHORT" else p)
+            for f, p in videos.items()]
     svc = None
     if not dry_run and any(kind not in uploads for kind, _ in plan):
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
@@ -150,7 +297,7 @@ def upload_videos(event, key: str, videos: dict, sources: list[str], quarter: st
     for kind, path in plan:
         meta = metadata.build_metadata(event, kind, cfg, sources, quarter, year)
         (run_dir / f"{kind}_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        if dry_run:
+        if dry_run and kind not in uploads:
             lines.append(f"[dry-run] {kind}: {meta['title']} ({path})")
             status.update(key, **{f"youtube_{kind}": "dry-run (not uploaded)"})
             continue
@@ -169,85 +316,159 @@ def upload_videos(event, key: str, videos: dict, sources: list[str], quarter: st
     return lines
 
 
-def cmd_upload(cfg, args) -> int:
-    """Upload the videos of an earlier run (e.g. a dry run) without generating them again."""
-    run_dir = cfg.path(cfg.storage.runs_dir) / f"{args.date}_{args.ticker.upper()}"
-    if not (run_dir / "event.json").exists():
-        log.error("No earlier run in %s", run_dir)
-        return 1
-    data = json.loads((run_dir / "event.json").read_text(encoding="utf-8"))
-    data.pop("ticker", None)
-    data["date"] = dt.date.fromisoformat(data["date"])
-    event = EarningsEvent(**data)
-    key = f"{event.ticker}|{event.date}|{event.fiscal}"
-    videos = {fmt: run_dir / f"{fmt.lower()}.mp4" for fmt in ("EXPLAINER", "SHORT")
-              if (run_dir / f"{fmt.lower()}.mp4").exists()}
-    if not videos:
-        log.error("No explainer.mp4 / short.mp4 in %s", run_dir)
-        return 1
-    # PDF file names carry the period (irdeck2026q4.pdf); the IR page is the listed source.
-    quarter, year = collector.infer_period(event, [p.name for p in sorted(run_dir.glob("*.pdf"))])
-    ir_url = (collector.load_sources(cfg.path(cfg.documents.ir_sources_file))
-              .get(event.ticker) or {}).get("ir_url")
-    state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
-    status.update(key, symbol=event.yahoo_ticker, company=event.name, earnings_date=event.date,
-                  period=f"{quarter} {year}" if quarter else str(year), ir_page=ir_url,
-                  **{f"{fmt.lower()}_status": "done" for fmt in videos})
-    method = cfg.notify.get("method", "none")
+# ---------------------------------------------------------------- commands
+
+def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
+             allow_generate: bool = True) -> bool:
+    """Process one row, recording failures in the CSV. Returns True on success."""
+    key, method = row["key"], cfg.notify.get("method", "none")
+    name = row.get("company") or key
+    log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
     try:
-        lines = upload_videos(event, key, videos, [ir_url] if ir_url else [], quarter, year, cfg,
-                              state, status, args.dry_run)
+        summary = process_report(row, cfg, state, status, dry_run, allow_generate)
+        if summary:
+            status.update(key, attempts=0)
+            notify.notify(method, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
+                                  f"{row.get('period') or ''}", summary)
+            print(summary)
+        return True
     except Exception as exc:  # noqa: BLE001
-        log.error("Upload failed for %s: %s", event.ticker, exc)
+        tb = traceback.format_exc()
+        log.error("Failed %s: %s\n%s", key, exc, tb)
         status.update(key, last_error=str(exc)[:500])
-        notify.notify(method, f"UPLOAD FAILED: {event.name}", str(exc))
-        return 1
-    if not args.dry_run:
-        state.upsert(key, status="done", error=None)
-        notify.notify(method, f"Published: {event.name}", "\n\n".join(lines))
-    print("\n\n".join(lines))
-    return 0
+        if dry_run:  # dry runs don't use up attempts
+            return False
+        attempts = int(status.get(key).get("attempts") or 0) + 1
+        limit = int(cfg.selection.get("max_attempts", 3))
+        ticker, date = key.split("|")
+        retry = f"python -m e2v.pipeline run --ticker {ticker} --date {date}"
+        if attempts >= limit:
+            status.update(key, attempts=attempts, stage=FAILED)
+            notify.notify(method, f"FAILED: {name}",
+                          f"{exc}\n\nGave up after {attempts} attempts. Retry with:\n{retry}"
+                          f"\n\n{tb[-1500:]}")
+        else:
+            status.update(key, attempts=attempts)
+            notify.notify(method, f"Error (attempt {attempts}/{limit}): {name}",
+                          f"{exc}\n\nThe next run continues where this one stopped.")
+        return False
+
+
+def _forced_row(cfg, args, day: dt.date, status: ReportStatus, events) -> dict | None:
+    """Row for `--ticker` (added to the CSV if missing); clears an earlier give-up."""
+    ticker = ticker_of(args.ticker)
+    # The report on --date if there is one, otherwise the latest one up to that day.
+    rows = [r for r in status.rows()
+            if r["key"].split("|")[0] == ticker and r["earnings_date"] <= str(day)]
+    rows = [r for r in rows if r["earnings_date"] == str(day)] or rows
+    if not rows:
+        match = sorted((e for e in events or [] if e.ticker == ticker and e.date <= day),
+                       key=lambda e: e.date, reverse=True)
+        if not match:
+            log.error("%s is not in %s or on the calendar", ticker, status.path)
+            return None
+        key = make_key(ticker, match[0].date)
+        status.update(key, **row_fields(match[0]), period=_period(match[0]), stage=PENDING)
+        return status.get(key)
+    row = max(rows, key=lambda r: r["earnings_date"])
+    if row.get("stage") in (FAILED, SKIP, DONE):
+        status.update(row["key"], stage=PENDING, attempts=0)
+    return status.get(row["key"])
 
 
 def cmd_run(cfg, args) -> int:
-    state = State(cfg.path(cfg.storage.state_db))
+    state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
     day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
-    events = fetch_events(cfg, day)
-    if args.first:  # test mode: first row on the calendar page, no filters
-        picks = events[:1]
-    elif args.ticker:
-        # Forced ticker ignores the "already picked" list, so it can retry a failed company.
-        window = cfg.selection.get("window", "today")
-        picks = [e for e in events
-                 if e.ticker.upper() == args.ticker.upper() and in_window(e, day, window)]
-        picks = sorted(picks, key=lambda e: e.date, reverse=True)[:1]
-    else:
-        picks = select_companies(events, day, cfg.selection, args.session, state.picked_keys())
-    method = cfg.notify.get("method", "none")
-    if not picks:
+    events = None
+    try:
+        events = sync_calendar(cfg, day, status)
+    except Exception as exc:  # noqa: BLE001 - unfinished rows can still be worked on
+        log.warning("Calendar sync failed: %s", exc)
+
+    if args.first or args.ticker:
+        if args.first:
+            if not events:
+                return 1
+            e = events[0]  # test mode: first row on the calendar page, no filters
+            key = make_key(e.ticker, e.date)
+            status.update(key, **row_fields(e), period=_period(e))
+            if (status.get(key).get("stage") or "") in (FAILED, SKIP, DONE, SCHEDULED, ""):
+                status.update(key, stage=PENDING, attempts=0)
+            row = status.get(key)
+        else:
+            row = _forced_row(cfg, args, day, status, events)
+        if not row:
+            return 1
+        return 0 if _attempt(row, cfg, state, status, args.dry_run) else 1
+
+    rows = queue(cfg, day, args.session, status)
+    if not rows:
         log.info("Nothing to process for %s (session=%s)", day, args.session)
         return 0
+    budget = int(cfg.selection.get("max_companies_per_run", 1))
     failures = 0
-    for event in picks:
-        log.info("Processing %s (%s), mcap %s", event.name, event.symbol, event.market_cap_text)
-        try:
-            summary = process_company(event, cfg, state, args.dry_run)
-            notify.notify(method, f"Published: {event.name} {event.fiscal or ''}", summary)
-        except Exception as exc:  # noqa: BLE001
-            failures += 1
-            tb = traceback.format_exc()
-            log.error("Failed %s: %s\n%s", event.ticker, exc, tb)
-            State(cfg.path(cfg.storage.state_db)).upsert(
-                f"{event.ticker}|{event.date}|{event.fiscal}",
-                status="dry-run-failed" if args.dry_run else "failed",  # dry runs don't block picks
-                error=str(exc)[:2000])
-            _status(cfg).update(f"{event.ticker}|{event.date}|{event.fiscal}",
-                                last_error=str(exc)[:500])
-            notify.notify(method, f"FAILED: {event.name}",
-                          f"{exc}\n\nIt won't be picked again automatically. Retry with:\n"
-                          f"python -m e2v.pipeline run --ticker {event.ticker} --date {event.date}"
-                          f"\n\n{tb[-1500:]}")
+    for row in rows:
+        # Uploading finished videos is free; making videos uses the NotebookLM daily quota.
+        if missing_videos(cfg, row, state):
+            if budget <= 0:
+                log.info("Leaving %s for a later run (max_companies_per_run reached)", row["key"])
+                continue
+            budget -= 1
+        failures += not _attempt(row, cfg, state, status, args.dry_run)
     return 1 if failures else 0
+
+
+def cmd_upload(cfg, args) -> int:
+    """Upload the videos of an earlier run (e.g. a dry run) without generating anything."""
+    state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
+    key = make_key(ticker_of(args.ticker), args.date)
+    row = status.get(key)
+    if not row:  # run from before the status file drove the pipeline
+        event_file = cfg.path(cfg.storage.runs_dir) / f"{args.date}_{ticker_of(args.ticker)}" / "event.json"
+        if not event_file.exists():
+            log.error("%s is not in %s and %s does not exist", key, status.path, event_file)
+            return 1
+        data = json.loads(event_file.read_text(encoding="utf-8"))
+        data.pop("ticker", None)
+        data["date"] = dt.date.fromisoformat(data["date"])
+        status.update(key, **row_fields(EarningsEvent(**data)), stage=READY)
+        row = status.get(key)
+    return 0 if _attempt(row, cfg, state, status, args.dry_run, allow_generate=False) else 1
+
+
+def cmd_sync(cfg, args) -> int:
+    day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
+    status = _status(cfg)
+    sync_calendar(cfg, day, status)
+    _print_queue(cfg, day, args.session, status)
+    return 0
+
+
+def cmd_calendar(cfg, args) -> None:
+    day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
+    until = day + dt.timedelta(days=int(cfg.selection.get("lookahead_days", 7)))
+    events = fetch_events(cfg, day, until)
+    status = _status(cfg)
+    stages = {r["key"]: r.get("stage") or PENDING for r in status.rows()}
+    print(f"{'date':10} {'sym':9} {'imp':3} {'sess':4} {'mcap':>10} {'fiscal':6} {'src':5} "
+          f"{'stage':9} name")
+    for e in sorted(events, key=lambda e: (e.date, -(e.market_cap or 0))):
+        mark = "*" if qualifies(e, cfg.selection) else " "
+        print(f"{mark}{e.date} {e.symbol:9} {e.importance:3} {e.session or '':4} "
+              f"{e.market_cap_text or '':>10} {e.fiscal or '':6} {e.source:5} "
+              f"{stages.get(make_key(e.ticker, e.date), ''):9} {e.name}")
+    print("\n* = qualifies for a video (added to the status file by `sync` / `run`)")
+    _print_queue(cfg, day, args.session, status)
+
+
+def _print_queue(cfg, day, session, status: ReportStatus) -> None:
+    rows = queue(cfg, day, session, status)
+    print(f"\nTo do on {day} (session={session or 'any'}):")
+    for r in rows or []:
+        print(f"  {r['key']:20} {r.get('stage') or PENDING:10} attempts={r.get('attempts') or 0}"
+              f"  {r.get('company', '')}")
+    if not rows:
+        print("  nothing")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -255,14 +476,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default=None)
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("calendar", "run"):
+    for name in ("calendar", "sync", "run"):
         sp = sub.add_parser(name)
         sp.add_argument("--date", help="YYYY-MM-DD (default: today in config timezone)")
         sp.add_argument("--session", choices=["AM", "PM"], default=None)
         if name == "run":
             sp.add_argument("--dry-run", action="store_true")
             group = sp.add_mutually_exclusive_group()
-            group.add_argument("--ticker", help="force a specific TSX ticker")
+            group.add_argument("--ticker", help="force one TSX ticker (also retries a failed one); "
+                                                "with --date, the report on that date")
             group.add_argument("--first", action="store_true",
                                help="test: process the first company on the calendar, ignoring "
                                     "date/importance/market-cap filters")
@@ -279,6 +501,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "calendar":
         cmd_calendar(cfg, args)
         return 0
+    if args.cmd == "sync":
+        return cmd_sync(cfg, args)
     if args.cmd == "auth-youtube":
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
                                   cfg.path(cfg.youtube.token_file), interactive=True)
