@@ -136,6 +136,17 @@ Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--po
 
 **Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
 
+**To use the Check connections button:**
+
+1. Open the Python environment (see *Open the Python environment* above), then start the dashboard:
+   ```powershell
+   python -m e2v.pipeline dashboard
+   ```
+2. It prints `Dashboard at http://127.0.0.1:8765/` and opens that page. Click **Check connections** there.
+3. Keep that PowerShell window open while you use the button. Closing it or pressing Ctrl+C stops the server.
+
+If the button says *"The button needs the dashboard server"*, you are on the plain file: the address bar shows `file:///C:/git/...` instead of `http://127.0.0.1:8765/`. Start the dashboard as above and use that address. Bookmark `http://127.0.0.1:8765/` (it works whenever `dashboard` is running) rather than the file.
+
 ## 4. Schedule it
 
 ```powershell
