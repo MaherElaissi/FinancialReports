@@ -7,6 +7,7 @@ generated, downloads finished ones, and only starts the videos that never starte
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,7 +157,7 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
 class Usage:
     used_percent: float          # five-hour window: the one a day's videos run into
     weekly_used_percent: float
-    resets_at: str
+    resets_at: dt.datetime       # local time the five-hour window resets
     video_cost_percent: float    # NotebookLM's estimate for the formats asked for
     sufficient: bool             # NotebookLM says it has quota for each of them
 
@@ -178,7 +179,7 @@ async def _usage(profile: str | None, formats: list[str]) -> Usage:
     five = windows[UsageWindowKind.FIVE_HOUR]
     return Usage(used_percent=five.used_percent,
                  weekly_used_percent=windows[UsageWindowKind.WEEKLY].used_percent,
-                 resets_at=five.resets_at.astimezone().strftime("%Y-%m-%d %H:%M"),
+                 resets_at=five.resets_at.astimezone().replace(tzinfo=None),
                  video_cost_percent=sum(a.estimated_cost_percent or 0 for a in wanted),
                  sufficient=all(a.has_sufficient_quota for a in wanted))
 

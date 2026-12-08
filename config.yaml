@@ -13,10 +13,17 @@ selection:
   max_companies_per_day: 2     # ... and per day (NotebookLM quota). Uploading videos that
                                # already exist, or waiting for ones generating, is not limited
   max_attempts: 3              # failed runs per report before it is marked "failed"
+  release_times: {AM: "07:30", PM: "17:30"}  # runs without --session (the retry) only take
+                               # today's reports after these local times (unknown session = AM)
   min_importance: 1            # Trading Economics star level (3 = "High Market Impact"); 1 = any,
                                # so market cap decides (Yahoo rates $1-10B companies 2 stars)
   min_market_cap: 1000000000   # CAD/USD as shown on the calendar ($1B)
   symbol_suffix: ":CN"         # Canadian listings only (skips e.g. LULU:US)
+
+# When reports still wait for NotebookLM quota at the end of a run, register the one-time
+# Windows task FinancialReports-Retry for when the five-hour usage resets (+ margin).
+retry_after_usage_reset: true
+retry_margin_minutes: 5
 
 documents:
   ir_sources_file: data/ir_sources.yaml
@@ -75,3 +82,4 @@ storage:
   runs_dir: data/runs
   state_db: data/state.db
   status_file: data/report_status.csv   # one row per report, updated at each step
+  dashboard_file: data/dashboard.html   # job runs + report status; `python -m e2v.pipeline dashboard`

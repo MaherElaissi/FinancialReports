@@ -15,6 +15,7 @@ youtube.py       resumable upload, AI-content flag, optional playlist
 notify.py        ntfy / Telegram / email
 state.py         SQLite copy of notebook / video task / YouTube IDs, so nothing is created or uploaded twice
 report_status.py data/report_status.csv: the job queue, one row per report with its stage
+dashboard.py     data/dashboard.html: job run history + status of every report
 pipeline.py      CLI that wires everything together
 ```
 
@@ -79,6 +80,14 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 - Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.
 - `python -m e2v.pipeline sync` only updates the CSV and prints what the next run would do.
 
+### Dashboard
+
+```powershell
+python -m e2v.pipeline dashboard
+```
+
+Opens `data/dashboard.html`: when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live. Bookmark it once; it's a plain file, no server needed.
+
 ## 4. Schedule it
 
 ```powershell
@@ -86,6 +95,8 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 ```
 
 The PC must be on and logged in. Logs are written to `data/logs/`.
+
+**Runs when NotebookLM usage resets.** If a run ends with reports still waiting because NotebookLM's five-hour usage is above `video.max_usage_percent`, it registers a one-time task, `FinancialReports-Retry`, for 5 minutes after the usage resets (`retry_margin_minutes`). That run does the same, so new videos keep coming without you starting anything, until `max_companies_per_day` is reached (the next morning's run continues). The retry only takes today's reports once they are released (`selection.release_times`, 07:30 / 17:30). It logs to `data/logs/<date>_Retry.log` and shows on the dashboard. Turn it off with `retry_after_usage_reset: false`. `Get-ScheduledTask FinancialReports-Retry | Get-ScheduledTaskInfo` shows when it will run next.
 
 ## 5. Move to GCP later
 

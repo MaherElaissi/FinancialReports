@@ -6,6 +6,7 @@ second notebook, start a second video or upload a video twice.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 from pathlib import Path
@@ -24,6 +25,9 @@ class State:
             self.db.execute("ALTER TABLE runs ADD COLUMN tasks TEXT DEFAULT '{}'")
         if "generation_day" not in cols:  # day the report last started NotebookLM videos
             self.db.execute("ALTER TABLE runs ADD COLUMN generation_day TEXT")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS job_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT, started_at TEXT,
+            finished_at TEXT, result TEXT, notes TEXT DEFAULT '[]')""")
         # Keys used to be TICKER|DATE|FISCAL; they are now TICKER|DATE.
         for (old,) in self.db.execute("SELECT key FROM runs WHERE key LIKE '%|%|%'").fetchall():
             new = "|".join(old.split("|")[:2])
@@ -51,6 +55,35 @@ class State:
     def uploads(self, key: str) -> dict:
         return self.get(key)["uploads"]
 
+    # ---- job run history (shown on the dashboard)
+
+    def start_job(self, command: str) -> int:
+        cur = self.db.execute("INSERT INTO job_runs(command, started_at) VALUES (?, ?)",
+                              (command, _now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def note_job(self, job_id: int, key: str, outcome: str) -> None:
+        """Record what a run did with one report (or `key` "*" for the run as a whole)."""
+        row = self.db.execute("SELECT notes FROM job_runs WHERE id=?", (job_id,)).fetchone()
+        notes = json.loads(row[0] or "[]") if row else []
+        notes.append({"key": key, "outcome": outcome, "at": _now()})
+        self.db.execute("UPDATE job_runs SET notes=? WHERE id=?", (json.dumps(notes), job_id))
+        self.db.commit()
+
+    def finish_job(self, job_id: int, result: str) -> None:
+        self.db.execute("UPDATE job_runs SET finished_at=?, result=? WHERE id=?",
+                        (_now(), result, job_id))
+        self.db.commit()
+
+    def jobs(self, limit: int = 50) -> list[dict]:
+        cur = self.db.execute("SELECT * FROM job_runs ORDER BY id DESC LIMIT ?", (limit,))
+        cols = [c[0] for c in cur.description]
+        out = [dict(zip(cols, r)) for r in cur.fetchall()]
+        for j in out:
+            j["notes"] = json.loads(j["notes"] or "[]")
+        return out
+
     def upsert(self, key: str, **fields) -> None:
         for name in ("uploads", "tasks"):
             if name in fields:
@@ -59,3 +92,7 @@ class State:
         sets = ", ".join(f"{k}=?" for k in fields) + ", updated_at=CURRENT_TIMESTAMP"
         self.db.execute(f"UPDATE runs SET {sets} WHERE key=?", (*fields.values(), key))
         self.db.commit()
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")

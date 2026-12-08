@@ -223,7 +223,7 @@ def test_notebooklm_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
     usage = {"used": 10.0}
     monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
-        used_percent=usage["used"], weekly_used_percent=5, resets_at="2026-12-04 15:00",
+        used_percent=usage["used"], weekly_used_percent=5, resets_at=dt.datetime(2026, 12, 4, 15, 0),
         video_cost_percent=73, sufficient=True))
     done = []
     monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
@@ -380,3 +380,69 @@ def test_report_status_csv(tmp_path):
     assert rows[0]["youtube_short"] == "https://youtube.com/shorts/x"
     s.remove("TD|2026-12-03")
     assert [r["key"] for r in s.rows()] == ["RY|2026-12-03", "RCI.B|2026-12-05"]
+
+
+def test_runs_are_recorded_on_the_dashboard(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    cfg, status = _synced(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    status.update("RY|2026-12-03", stage="done", youtube_explainer="https://youtu.be/abc",
+                  notebook_url="https://notebooklm.google.com/notebook/nb1")
+    status.update("TD|2026-12-03", last_error="waiting: NotebookLM usage is 53%")
+
+    def fake(row, *a, **k):
+        if row["key"].startswith("TD"):
+            raise RuntimeError("no PDFs <yet>")
+        return "ok\nhttps://youtu.be/xyz"
+    monkeypatch.setattr(pipeline, "process_report", fake)
+    assert pipeline.cmd_run(cfg, _args(session="AM")) == 1
+    job = pipeline.State(tmp_path / "state.db").jobs()[0]
+    assert job["command"] == "run --date 2026-12-04 --session AM" and job["result"] == "errors"
+    outcomes = {n["key"]: n["outcome"] for n in job["notes"]}
+    assert outcomes["TD|2026-12-03"].startswith("error: attempt 1/3")
+    page = (tmp_path / "dashboard.html").read_text(encoding="utf-8")
+    assert "Royal Bank of Canada" in page and "https://youtu.be/abc" in page
+    assert "no PDFs &lt;yet&gt;" in page and "<yet>" not in page  # escaped
+    assert "run --date 2026-12-04 --session AM" in page and "Published" in page
+
+
+def test_retry_is_scheduled_when_usage_resets(tmp_path, monkeypatch):
+    from e2v import pipeline, scheduler
+    from e2v import videogen_notebooklm as vg
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    cfg["video"]["max_usage_percent"] = 30
+    state = pipeline.State(tmp_path / "state.db")
+    job = pipeline.Job(cfg, state, "run")
+    usage = {"used": 53.0}
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+        used_percent=usage["used"], weekly_used_percent=3, resets_at=dt.datetime(2026, 12, 4, 13, 9),
+        video_cost_percent=73, sufficient=True))
+    scheduled = []
+    monkeypatch.setattr(scheduler, "schedule_retry", lambda at: scheduled.append(at) or True)
+
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    assert scheduled == [dt.datetime(2026, 12, 4, 13, 14)]
+    assert "Next run scheduled for Fri Dec 4, 13:14" in state.jobs(1)[0]["notes"][-1]["outcome"]
+    # Usage already fine: the regular runs pick the reports up, no extra task.
+    usage["used"] = 10.0
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    # Daily limit reached: nothing until tomorrow's AM run.
+    usage["used"] = 80.0
+    state.upsert("RY|2026-12-03", generation_day=str(day))
+    state.upsert("TD|2026-12-03", generation_day=str(day))
+    pipeline.schedule_after_reset(cfg, day, None, state, status, job)
+    assert len(scheduled) == 1
+
+
+def test_runs_without_session_wait_for_todays_release(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    early = [r["key"] for r in pipeline.queue(cfg, day, None, status, dt.datetime(2026, 12, 4, 4, 14))]
+    later = [r["key"] for r in pipeline.queue(cfg, day, None, status, dt.datetime(2026, 12, 4, 9, 0))]
+    assert "NA|2026-12-04" not in early and "RY|2026-12-03" in early  # NA (AM) not out at 04:14
+    assert "NA|2026-12-04" in later

@@ -18,6 +18,7 @@ Usage (from project root, with PYTHONPATH=src or `pip install -e .`):
     python -m e2v.pipeline run --ticker NA --date 2026-12-04   # force one report (also retries)
     python -m e2v.pipeline run --first --dry-run    # test: first company listed on the calendar
     python -m e2v.pipeline upload --ticker RY --date 2026-12-03   # upload videos already in data/runs
+    python -m e2v.pipeline dashboard                # open data/dashboard.html (runs + reports)
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ import traceback
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import collector, llm, metadata, notify, video_tools, youtube
+from . import collector, dashboard, llm, metadata, notify, scheduler, video_tools, youtube
 from .calendar_te import EarningsEvent, fetch_calendar, parse_money
 from .calendar_yahoo import fetch_yahoo
 from .config import load_config
@@ -168,11 +169,11 @@ def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
         log.warning("Could not read NotebookLM usage, continuing without the check: %s", exc)
         return None
     log.info("NotebookLM usage: %.0f%% of the five-hour limit (resets %s), %.0f%% weekly; "
-             "the videos cost about %.0f%%", usage.used_percent, usage.resets_at,
+             "the videos cost about %.0f%%", usage.used_percent, f"{usage.resets_at:%H:%M}",
              usage.weekly_used_percent, usage.video_cost_percent)
     if usage.used_percent >= float(limit):
         return (f"NotebookLM usage is {usage.used_percent:.0f}% (must be under {limit}%), "
-                f"resets {usage.resets_at}")
+                f"resets {usage.resets_at:%a %H:%M}")
     if not usage.sufficient:
         return "NotebookLM reports not enough quota for the videos"
     return None
@@ -205,8 +206,20 @@ def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent
     return events
 
 
-def queue(cfg, day: dt.date, session: str | None, status: ReportStatus) -> list[dict]:
-    """Rows to work on now: due, not finished; reports already under way first."""
+def _released(cfg, row: dict, now: dt.datetime) -> bool:
+    """Has today's report been released yet? (selection.release_times, local time)"""
+    times = {"AM": "07:30", "PM": "17:30", **cfg.selection.get("release_times", {})}
+    hh, mm = map(int, times.get((row.get("session") or "AM").upper(), times["AM"]).split(":"))
+    return now.time() >= dt.time(hh, mm)
+
+
+def queue(cfg, day: dt.date, session: str | None, status: ReportStatus,
+          now: dt.datetime | None = None) -> list[dict]:
+    """Rows to work on now: due, not finished; reports already under way first.
+
+    With `now` (runs without --session, e.g. the retry after a NotebookLM reset), today's
+    reports are only due once their release time has passed.
+    """
     due = []
     for row in status.rows():
         stage = row.get("stage") or PENDING
@@ -217,6 +230,8 @@ def queue(cfg, day: dt.date, session: str | None, status: ReportStatus) -> list[
             continue
         # Today's after-close reports wait for the PM run (and vice versa).
         if date == day and session and row.get("session") and row["session"].upper() != session:
+            continue
+        if date == day and not session and now and not _released(cfg, row, now):
             continue
         due.append(row)
     due.sort(key=lambda r: (r.get("stage") not in STARTED, -(parse_money(r.get("market_cap")) or 0),
@@ -364,8 +379,8 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
 # ---------------------------------------------------------------- commands
 
 def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-             allow_generate: bool = True) -> bool:
-    """Process one row, recording failures in the CSV. Returns True on success."""
+             allow_generate: bool = True) -> tuple[bool, str]:
+    """Process one row, recording failures in the CSV. Returns (success, what happened)."""
     key, method = row["key"], cfg.notify.get("method", "none")
     name = row.get("company") or key
     log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
@@ -376,13 +391,15 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
             notify.notify(method, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
                                   f"{row.get('period') or ''}", summary)
             print(summary)
-        return True
+            return True, ("videos ready: dry run, not uploaded" if dry_run
+                          else "published: " + " ".join(summary.split("\n")[-1:]))
+        return True, "already done: nothing left to do"
     except Exception as exc:  # noqa: BLE001
         tb = traceback.format_exc()
         log.error("Failed %s: %s\n%s", key, exc, tb)
         status.update(key, last_error=str(exc)[:500])
         if dry_run:  # dry runs don't use up attempts
-            return False
+            return False, f"error: {exc}"
         attempts = int(status.get(key).get("attempts") or 0) + 1
         limit = int(cfg.selection.get("max_attempts", 3))
         ticker, date = key.split("|")
@@ -392,11 +409,12 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
             notify.notify(method, f"FAILED: {name}",
                           f"{exc}\n\nGave up after {attempts} attempts. Retry with:\n{retry}"
                           f"\n\n{tb[-1500:]}")
+            return False, f"gave up: after {attempts} attempts: {exc}"
         else:
             status.update(key, attempts=attempts)
             notify.notify(method, f"Error (attempt {attempts}/{limit}): {name}",
                           f"{exc}\n\nThe next run continues where this one stopped.")
-        return False
+            return False, f"error: attempt {attempts}/{limit}, retried next run: {exc}"
 
 
 def _forced_row(cfg, args, day: dt.date, status: ReportStatus, events) -> dict | None:
@@ -421,7 +439,45 @@ def _forced_row(cfg, args, day: dt.date, status: ReportStatus, events) -> dict |
     return status.get(row["key"])
 
 
-def cmd_run(cfg, args) -> int:
+class Job:
+    """One pipeline run, recorded in state.db and shown on the dashboard."""
+
+    def __init__(self, cfg, state: State, command: str):
+        self.cfg, self.state = cfg, state
+        self.id = state.start_job(command)
+        dashboard.write(cfg)
+
+    def note(self, key: str, outcome: str) -> None:
+        self.state.note_job(self.id, key, outcome)
+        dashboard.write(self.cfg)
+
+    def finish(self, result: str) -> None:
+        self.state.finish_job(self.id, result)
+        dashboard.write(self.cfg)
+
+
+def _recorded(name: str, body):
+    """Run `body(cfg, args, job)` as a recorded job: ok / errors / nothing to do / crashed."""
+    def cmd(cfg, args) -> int:
+        flags = [f"--{k.replace('_', '-')} {v}" for k, v in vars(args).items()
+                 if k in ("session", "ticker", "date") and v]
+        flags += [f"--{k.replace('_', '-')}" for k in ("first", "dry_run", "retry")
+                  if getattr(args, k, False)]
+        job = Job(cfg, State(cfg.path(cfg.storage.state_db)), " ".join([name, *flags]))
+        try:
+            code = body(cfg, args, job)
+        except BaseException as exc:
+            job.note("*", f"crashed: {exc}")
+            job.finish("crashed")
+            raise
+        notes = [n for n in job.state.jobs(1)[0]["notes"] if n["key"] != "*"]
+        waited = notes and all(n["outcome"].startswith("waiting") for n in notes)
+        job.finish("errors" if code else "waiting" if waited else "ok" if notes else "nothing to do")
+        return code
+    return cmd
+
+
+def _run(cfg, args, job: Job) -> int:
     state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
     day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
     events = None
@@ -429,6 +485,7 @@ def cmd_run(cfg, args) -> int:
         events = sync_calendar(cfg, day, status)
     except Exception as exc:  # noqa: BLE001 - unfinished rows can still be worked on
         log.warning("Calendar sync failed: %s", exc)
+        job.note("*", f"Calendar sync failed: {exc}")
 
     if args.first or args.ticker:
         if args.first:
@@ -443,34 +500,78 @@ def cmd_run(cfg, args) -> int:
         else:
             row = _forced_row(cfg, args, day, status, events)
         if not row:
+            job.note("*", f"{args.ticker or 'first'}: not in the status file or on the calendar")
             return 1
-        return 0 if _attempt(row, cfg, state, status, args.dry_run) else 1
+        ok, outcome = _attempt(row, cfg, state, status, args.dry_run)
+        job.note(row["key"], outcome)
+        return 0 if ok else 1
 
-    rows = queue(cfg, day, args.session, status)
+    now = None if args.date else dt.datetime.now(ZoneInfo(cfg.get("timezone", "America/Toronto"))
+                                                 ).replace(tzinfo=None)
+    rows = queue(cfg, day, args.session, status, now)
     if not rows:
         log.info("Nothing to process for %s (session=%s)", day, args.session)
         return 0
     budget = int(cfg.selection.get("max_companies_per_run", 2))
-    failures = 0
+    failures, blocked = 0, None
     for row in rows:
         # Uploading finished videos, or waiting for videos already generating, is free.
         # Starting videos uses the NotebookLM quota: check the limits first.
         if new_videos(cfg, row, state):
             if budget <= 0:
                 log.info("Leaving %s for a later run (max_companies_per_run reached)", row["key"])
+                job.note(row["key"], "waiting: max_companies_per_run reached")
                 continue
-            reason = quota_blocker(cfg, row["key"], day, state)
+            reason = blocked or quota_blocker(cfg, row["key"], day, state)
             if reason:
+                blocked = reason  # still true for the rest of this run
                 log.info("Leaving %s for a later run: %s", row["key"], reason)
                 status.update(row["key"], last_error=f"waiting: {reason}")
+                job.note(row["key"], f"waiting: {reason}")
                 continue
             budget -= 1
             state.upsert(row["key"], generation_day=str(day))
-        failures += not _attempt(row, cfg, state, status, args.dry_run)
+        ok, outcome = _attempt(row, cfg, state, status, args.dry_run)
+        job.note(row["key"], outcome)
+        failures += not ok
+    if not args.dry_run and not args.date:
+        schedule_after_reset(cfg, day, now, state, status, job)
     return 1 if failures else 0
 
 
-def cmd_upload(cfg, args) -> int:
+def schedule_after_reset(cfg, day: dt.date, now, state: State, status: ReportStatus,
+                         job: Job) -> None:
+    """Reports still need videos but NotebookLM usage is too high: run again when it resets.
+
+    Not when today's max_companies_per_day is reached (the next AM run takes over), nor
+    when usage is fine (then only max_companies_per_run held them back: the next regular
+    run picks them up).
+    """
+    if not cfg.get("retry_after_usage_reset", True) or cfg.video.get("max_usage_percent") is None:
+        return
+    if not any(new_videos(cfg, r, state) for r in queue(cfg, day, None, status)):
+        return
+    if len(state.generated_on(day)) >= int(cfg.selection.get("max_companies_per_day", 2)):
+        return
+    from .videogen_notebooklm import get_usage  # lazy: heavy import
+
+    try:
+        usage = get_usage(cfg.video)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not read NotebookLM usage to schedule a retry: %s", exc)
+        return
+    if usage.used_percent < float(cfg.video.max_usage_percent):
+        return
+    at = usage.resets_at + dt.timedelta(minutes=int(cfg.get("retry_margin_minutes", 5)))
+    if scheduler.schedule_retry(at):
+        job.note("*", f"Next run scheduled for {at:%a %b} {at.day}, {at:%H:%M}, "
+                      f"after NotebookLM usage resets ({usage.used_percent:.0f}% now)")
+
+
+cmd_run = _recorded("run", _run)
+
+
+def _upload(cfg, args, job: Job) -> int:
     """Upload the videos of an earlier run (e.g. a dry run) without generating anything."""
     state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
     key = make_key(ticker_of(args.ticker), args.date)
@@ -479,13 +580,19 @@ def cmd_upload(cfg, args) -> int:
         event_file = cfg.path(cfg.storage.runs_dir) / f"{args.date}_{ticker_of(args.ticker)}" / "event.json"
         if not event_file.exists():
             log.error("%s is not in %s and %s does not exist", key, status.path, event_file)
+            job.note(key, f"error: no earlier run in {event_file.parent}")
             return 1
         data = json.loads(event_file.read_text(encoding="utf-8"))
         data.pop("ticker", None)
         data["date"] = dt.date.fromisoformat(data["date"])
         status.update(key, **row_fields(EarningsEvent(**data)), stage=READY)
         row = status.get(key)
-    return 0 if _attempt(row, cfg, state, status, args.dry_run, allow_generate=False) else 1
+    ok, outcome = _attempt(row, cfg, state, status, args.dry_run, allow_generate=False)
+    job.note(key, outcome)
+    return 0 if ok else 1
+
+
+cmd_upload = _recorded("upload", _upload)
 
 
 def cmd_sync(cfg, args) -> int:
@@ -537,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
             group = sp.add_mutually_exclusive_group()
             group.add_argument("--ticker", help="force one TSX ticker (also retries a failed one); "
                                                 "with --date, the report on that date")
+            sp.add_argument("--retry", action="store_true",
+                            help="label for the run started by the NotebookLM-reset task")
             group.add_argument("--first", action="store_true",
                                help="test: process the first company on the calendar, ignoring "
                                     "date/importance/market-cap filters")
@@ -545,16 +654,27 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--date", required=True, help="report date YYYY-MM-DD (the run folder's date)")
     up.add_argument("--dry-run", action="store_true", help="only write the metadata files")
     sub.add_parser("auth-youtube")
+    sub.add_parser("dashboard", help="rebuild data/dashboard.html and open it in the browser")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per NotebookLM request
     cfg = load_config(args.config)
     if args.cmd == "calendar":
         cmd_calendar(cfg, args)
         return 0
     if args.cmd == "sync":
         return cmd_sync(cfg, args)
+    if args.cmd == "dashboard":
+        path = dashboard.write(cfg)
+        if not path:
+            return 1
+        import webbrowser
+
+        print(path)
+        webbrowser.open(path.as_uri())
+        return 0
     if args.cmd == "auth-youtube":
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
                                   cfg.path(cfg.youtube.token_file), interactive=True)

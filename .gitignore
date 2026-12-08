@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 .venv/
 data/report_status.csv
+data/dashboard.html
