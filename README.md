@@ -50,6 +50,35 @@ python -m e2v.pipeline calendar      # live: calendars + what the next run would
 
 ## 3. First runs
 
+### Open the Python environment
+
+In every new PowerShell window, before running any `python -m e2v.pipeline` or `notebooklm` command:
+
+```powershell
+cd C:\git\FinancialReports
+.venv\Scripts\Activate.ps1           # prompt now starts with (.venv)
+$env:PYTHONPATH = "src"
+```
+
+If activation fails with "running scripts is disabled", run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once. Type `deactivate` to leave.
+
+### Run the job now
+
+```powershell
+notebooklm auth check --test                       # NotebookLM still signed in? If not: notebooklm login
+python -m e2v.pipeline sync                        # only updates the queue and shows what the run would do
+python -m e2v.pipeline run                         # the job, in this window
+```
+
+Or start the scheduled task, which runs the same job in the background and logs to `data/logs/<date>_Every5h.log` (no environment needed):
+
+```powershell
+Start-ScheduledTask -TaskName 'FinancialReports-Every5h'
+Get-Content data\logs\$(Get-Date -Format yyyy-MM-dd)_Every5h.log -Tail 20 -Wait   # follow it; Ctrl+C to stop
+```
+
+### Try one report first
+
 ```powershell
 python -m e2v.pipeline -v run --ticker NA --date 2026-12-04 --dry-run   # full run, no upload
 # check data/runs/2026-12-04_NA/: PDFs, explainer.mp4, short.mp4, *_metadata.json, facts.md
