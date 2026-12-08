@@ -30,6 +30,8 @@ class EarningsEvent:
     session: str | None    # "AM" (before open) / "PM" (after close)
     importance: int        # 1..3, 3 = "High Market Impact"
     te_url: str | None
+    source: str = "te"     # "te" (Trading Economics) or "yahoo"
+    fiscal_year: int | None = None  # e.g. 2026 (Yahoo lists it for upcoming reports)
 
     @property
     def ticker(self) -> str:

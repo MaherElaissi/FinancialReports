@@ -5,3 +5,4 @@ data/state.db
 __pycache__/
 *.pyc
 .venv/
+data/report_status.csv

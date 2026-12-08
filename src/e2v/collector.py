@@ -115,8 +115,31 @@ def download_pdf(url: str, dest_dir: Path, max_mb: int) -> Path | None:
         return None
 
 
-def collect_documents(event: EarningsEvent, cfg, run_dir: Path) -> tuple[list[Path], str | None]:
-    """Returns (downloaded_pdfs, ir_url_used)."""
+def infer_period(event: EarningsEvent, pdf_urls: list[str]) -> tuple[str | None, int]:
+    """Fiscal quarter and year of the report, e.g. ("Q4", 2026).
+
+    Calendar data first; otherwise read them from the best-ranked PDF links
+    (irdeck2026q4.pdf -> Q4, 2026). The year falls back to the report date's year.
+    """
+    quarter, year = event.fiscal, event.fiscal_year
+    for url in pdf_urls:
+        name = Path(urlparse(url).path).name.lower()
+        if not quarter:
+            m = re.search(r"q([1-4])(?!\d)", name) or re.search(r"(?<!\d)([1-4])q", name)
+            word = next((k for k, (_, w) in QUARTER_WORDS.items()
+                         if f"{w}-quarter" in name or f"{w}_quarter" in name), None)
+            quarter = f"Q{m.group(1)}" if m else word
+        if not year:
+            m = re.search(r"(?<!\d)(20\d{2})", name)
+            year = int(m.group(1)) if m else None
+        if quarter and year:
+            break
+    return quarter, year or event.date.year
+
+
+def collect_documents(event: EarningsEvent, cfg, run_dir: Path
+                      ) -> tuple[list[Path], str | None, list[str]]:
+    """Returns (downloaded_pdfs, ir_url_used, their_urls)."""
     dcfg = cfg.documents
     src_file = cfg.path(dcfg.ir_sources_file)
     sources = load_sources(src_file)
@@ -136,15 +159,16 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path) -> tuple[list[Pa
         log.info("Scanning IR page (%s): %s", attempt, ir_url)
         html = _get_html(ir_url, dcfg.get("use_playwright_fallback", True))
         links = find_pdf_links(html, ir_url, event.fiscal, event.date)
-        pdfs = []
+        pdfs, urls = [], []
         for _, href in links:
             p = download_pdf(href, run_dir, dcfg.get("max_pdf_mb", 150))
             if p:
                 pdfs.append(p)
+                urls.append(href)
             if len(pdfs) >= dcfg.get("max_pdfs_per_company", 4):
                 break
         if pdfs:
             if attempt == "discovered":
                 save_source(src_file, event.ticker, event.name, ir_url)
-            return pdfs, ir_url
-    return [], ir_url
+            return pdfs, ir_url, urls
+    return [], ir_url, []

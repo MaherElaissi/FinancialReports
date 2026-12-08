@@ -4,15 +4,17 @@ Daily pipeline: **Trading Economics earnings calendar â†’ pick top TSX company â
 
 ```
 calendar_te.py   parse https://tradingeconomics.com/canada/earnings (plain HTML, no browser needed)
-selector.py      today + ":CN" + "High Market Impact" star + market cap  -> top N
+calendar_yahoo.py parse https://ca.finance.yahoo.com/calendar/earnings (Playwright; merged with the above)
+selector.py      this month up to today (selection.window) + ":CN" + "High Market Impact" star + market cap -> top N
 collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> rank & download PDFs
 llm.py           Gemini + Google Search grounding: news links, IR discovery, JSON metadata
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
 video_tools.py   ffmpeg: make the Short vertical if needed
-metadata.py      title / description / tags (+ sources, disclaimer, #Shorts)
+metadata.py      YouTube title / description / tags from youtube.*_template in config.yaml (+ sources, disclaimer, #Shorts)
 youtube.py       resumable upload, AI-content flag, optional playlist
 notify.py        ntfy / Telegram / email
-state.py         SQLite: never process or upload the same company/quarter twice
+state.py         SQLite: once a company/quarter is done or failed it is never picked again
+report_status.py data/report_status.csv: one row per report (PDFs, notebook link, video + upload status)
 pipeline.py      CLI that wires everything together
 ```
 
@@ -48,12 +50,14 @@ python -m e2v.pipeline calendar      # live: shows today's companies and what it
 ## 3. First runs
 
 ```powershell
-python -m e2v.pipeline run --ticker NA --date 2026-12-04 --dry-run -v   # full run, no upload
+python -m e2v.pipeline -v run --ticker NA --date 2026-12-04 --dry-run   # full run, no upload
 # check data/runs/2026-12-04_NA/: PDFs, explainer.mp4, short.mp4, *_metadata.json, facts.md
 python -m e2v.pipeline run --session AM                                 # real run
 ```
 
 Check `data/ir_sources.yaml`. The seeded bank URLs are **unverified**, so open each once in a browser and fix it if needed. Auto-discovered entries get appended with `verified: false`.
+
+A company is saved in `data/state.db` when its run finishes (done or failed) and is not picked again. Dry runs don't count. To retry a failed one: `python -m e2v.pipeline run --ticker TD --date 2026-12-03`. In `calendar` output, `x` marks already-picked companies.
 
 ## 4. Schedule it
 

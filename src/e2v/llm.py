@@ -14,13 +14,21 @@ log = logging.getLogger(__name__)
 _URL_RE = re.compile(r"https?://[^\s\)\]\"'<>]+")
 
 
-def _client():
-    from google import genai  # lazy import
+_CLIENT = None
 
-    key = env("GEMINI_API_KEY")
-    if not key:
-        raise RuntimeError("GEMINI_API_KEY is not set (.env)")
-    return genai.Client(api_key=key)
+
+def _client():
+    """One shared client: a temporary `genai.Client()` is closed when garbage-collected,
+    which can happen mid-call ("Cannot send a request, as the client has been closed")."""
+    global _CLIENT
+    if _CLIENT is None:
+        from google import genai  # lazy import
+
+        key = env("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY is not set (.env)")
+        _CLIENT = genai.Client(api_key=key)
+    return _CLIENT
 
 
 def _resolve(url: str) -> str:

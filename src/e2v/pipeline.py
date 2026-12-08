@@ -7,6 +7,7 @@ Usage (from project root, with PYTHONPATH=src or `pip install -e .`):
     python -m e2v.pipeline run --session PM         # evening run (after-close releases)
     python -m e2v.pipeline run --dry-run            # everything except the YouTube upload
     python -m e2v.pipeline run --ticker NA --date 2026-12-04   # force one company
+    python -m e2v.pipeline run --first --dry-run    # test: first company listed on the calendar
 """
 from __future__ import annotations
 
@@ -20,8 +21,10 @@ from zoneinfo import ZoneInfo
 
 from . import collector, llm, metadata, notify, video_tools, youtube
 from .calendar_te import fetch_calendar
+from .calendar_yahoo import fetch_yahoo
 from .config import load_config
-from .selector import select_companies
+from .report_status import ReportStatus
+from .selector import in_window, select_companies
 from .state import State
 
 log = logging.getLogger("e2v")
@@ -31,35 +34,76 @@ def _today(cfg) -> dt.date:
     return dt.datetime.now(ZoneInfo(cfg.get("timezone", "America/Toronto"))).date()
 
 
+def fetch_events(cfg, day: dt.date) -> list:
+    """Trading Economics + Yahoo Finance calendars, merged.
+
+    Trading Economics comes first (so `--first` is its first row) and wins when both list
+    the same ticker on the same day. Yahoo is only read for the days in the selection window.
+    """
+    events = []
+    try:
+        events = fetch_calendar(cfg.calendar_url, today=day)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Trading Economics calendar failed: %s", exc)
+    yahoo_url = cfg.get("yahoo_calendar_url")
+    if yahoo_url:
+        window = cfg.selection.get("window", "today")
+        start = day.replace(day=1) if window == "month" else day
+        days = [start + dt.timedelta(n) for n in range((day - start).days + 1)]
+        try:
+            seen = {(e.ticker, e.date) for e in events}
+            events += [e for e in fetch_yahoo(yahoo_url, days) if (e.ticker, e.date) not in seen]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Yahoo calendar failed: %s", exc)
+    if not events:
+        raise RuntimeError("Both earnings calendars failed - see warnings above")
+    return events
+
+
 def cmd_calendar(cfg, args) -> None:
     day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
-    events = fetch_calendar(cfg.calendar_url, today=day)
-    print(f"{'date':10} {'sym':9} {'imp':3} {'sess':4} {'mcap':>10} {'fiscal':6} name")
+    events = fetch_events(cfg, day)
+    picked = State(cfg.path(cfg.storage.state_db)).picked_keys()
+    print(f"{'date':10} {'sym':9} {'imp':3} {'sess':4} {'mcap':>10} {'fiscal':6} {'src':5} name")
     for e in sorted(events, key=lambda e: (e.date, -(e.market_cap or 0))):
-        mark = "*" if e.date == day else " "
+        key = f"{e.ticker}|{e.date}|{e.fiscal}"
+        mark = "x" if key in picked else "*" if e.date == day else " "
         print(f"{mark}{e.date} {e.symbol:9} {e.importance:3} {e.session or '':4} "
-              f"{e.market_cap_text or '':>10} {e.fiscal or '':6} {e.name}")
-    picks = select_companies(events, day, cfg.selection, args.session, set())
-    print("\nWould pick:", ", ".join(f"{p.name} ({p.ticker})" for p in picks) or "nothing")
+              f"{e.market_cap_text or '':>10} {e.fiscal or '':6} {e.source:5} {e.name}")
+    picks = select_companies(events, day, cfg.selection, args.session, picked)
+    print(f"\n* = today, x = already picked. Window: {cfg.selection.get('window', 'today')}")
+    print("Would pick:", ", ".join(f"{p.name} ({p.ticker})" for p in picks) or "nothing")
+
+
+def _status(cfg) -> ReportStatus:
+    return ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
 
 
 def process_company(event, cfg, state: State, dry_run: bool) -> str:
     key = f"{event.ticker}|{event.date}|{event.fiscal}"
+    status = _status(cfg)
     run_dir = cfg.path(cfg.storage.runs_dir) / f"{event.date}_{event.ticker}"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "event.json").write_text(json.dumps(event.to_dict(), indent=2), encoding="utf-8")
     state.upsert(key, ticker=event.ticker, report_date=str(event.date), status="running", error=None)
+    status.update(key, symbol=event.yahoo_ticker, company=event.name, earnings_date=event.date,
+                  last_error="")
 
     # 1) Documents
-    pdfs, ir_url = collector.collect_documents(event, cfg, run_dir)
-    log.info("%s: %d PDFs from %s", event.ticker, len(pdfs), ir_url)
+    pdfs, ir_url, pdf_urls = collector.collect_documents(event, cfg, run_dir)
+    quarter, year = collector.infer_period(event, pdf_urls)
+    period = f"{quarter} {year}" if quarter else str(year)
+    log.info("%s %s: %d PDFs from %s", event.ticker, period, len(pdfs), ir_url)
+    status.update(key, period=period, ir_page=ir_url, report_links=" | ".join(pdf_urls),
+                  pdfs_found=len(pdfs))
     news: list[str] = []
     try:
-        news = llm.find_news_links(cfg.llm.model, event.name, event.ticker, event.fiscal or "",
+        news = llm.find_news_links(cfg.llm.model, event.name, event.ticker, period,
                                    str(event.date), cfg.documents.get("extra_web_sources", 2),
                                    list(cfg.documents.get("exclude_domains", [])))
     except Exception as exc:  # noqa: BLE001
         log.warning("News search failed: %s", exc)
+    status.update(key, news_links_found=len(news))
     if not pdfs and not news:
         raise RuntimeError("No documents or news found - check ir_sources.yaml for this ticker")
     sources = ([ir_url] if ir_url else []) + news
@@ -67,12 +111,13 @@ def process_company(event, cfg, state: State, dry_run: bool) -> str:
     # 2) Videos
     vcfg = cfg.video
     prompt = cfg.path(vcfg.prompt_file).read_text(encoding="utf-8").format_map(
-        {"company": event.name, "ticker": event.ticker, "fiscal": event.fiscal or "",
+        {"company": event.name, "ticker": event.ticker, "fiscal": quarter or "", "year": year,
          "date": f"{event.date:%B %d, %Y}"})
-    title = f"{event.ticker} {event.fiscal} {event.date}"
+    title = f"{event.name} {period} Earnings Call"
     from .videogen_notebooklm import generate_videos  # lazy: heavy import
 
-    result = generate_videos(title, pdfs, news, prompt, vcfg, run_dir)
+    result = generate_videos(title, pdfs, news, prompt, vcfg, run_dir,
+                             on_status=lambda **fields: status.update(key, **fields))
     (run_dir / "facts.md").write_text(result.facts or "", encoding="utf-8")
     state.upsert(key, notebook_id=result.notebook_id)
 
@@ -88,30 +133,44 @@ def process_company(event, cfg, state: State, dry_run: bool) -> str:
                                                    cfg.path(cfg.youtube.token_file))
     lines = []
     for kind, path in plan:
-        meta = metadata.build_metadata(event, result.facts, kind, cfg, sources)
+        meta = metadata.build_metadata(event, kind, cfg, sources, quarter, year)
         (run_dir / f"{kind}_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         if dry_run:
             lines.append(f"[dry-run] {kind}: {meta['title']} ({path})")
+            status.update(key, **{f"youtube_{kind}": "dry-run (not uploaded)"})
             continue
         if kind not in uploads:  # idempotent: never upload twice
-            uploads[kind] = youtube.upload_video(svc, path, meta, cfg.youtube)
+            status.update(key, **{f"youtube_{kind}": "uploading"})
+            try:
+                uploads[kind] = youtube.upload_video(svc, path, meta, cfg.youtube)
+            except Exception:
+                status.update(key, **{f"youtube_{kind}": "failed"})
+                raise
             state.upsert(key, uploads=uploads)
         url = (f"https://youtube.com/shorts/{uploads[kind]}" if kind == "short"
                else f"https://youtu.be/{uploads[kind]}")
+        status.update(key, **{f"youtube_{kind}": url})
         lines.append(f"{kind}: {meta['title']}\n{url}")
 
     state.upsert(key, status="dry-run" if dry_run else "done")
-    return f"{event.name} ({event.ticker}) {event.fiscal}\n\n" + "\n\n".join(lines)
+    notebook = f"Notebook: https://notebooklm.google.com/notebook/{result.notebook_id}"
+    return f"{event.name} ({event.ticker}) {period}\n{notebook}\n\n" + "\n\n".join(lines)
 
 
 def cmd_run(cfg, args) -> int:
     state = State(cfg.path(cfg.storage.state_db))
     day = dt.date.fromisoformat(args.date) if args.date else _today(cfg)
-    events = fetch_calendar(cfg.calendar_url, today=day)
-    if args.ticker:
-        picks = [e for e in events if e.ticker.upper() == args.ticker.upper() and e.date == day]
+    events = fetch_events(cfg, day)
+    if args.first:  # test mode: first row on the calendar page, no filters
+        picks = events[:1]
+    elif args.ticker:
+        # Forced ticker ignores the "already picked" list, so it can retry a failed company.
+        window = cfg.selection.get("window", "today")
+        picks = [e for e in events
+                 if e.ticker.upper() == args.ticker.upper() and in_window(e, day, window)]
+        picks = sorted(picks, key=lambda e: e.date, reverse=True)[:1]
     else:
-        picks = select_companies(events, day, cfg.selection, args.session, state.done_keys())
+        picks = select_companies(events, day, cfg.selection, args.session, state.picked_keys())
     method = cfg.notify.get("method", "none")
     if not picks:
         log.info("Nothing to process for %s (session=%s)", day, args.session)
@@ -121,14 +180,21 @@ def cmd_run(cfg, args) -> int:
         log.info("Processing %s (%s), mcap %s", event.name, event.symbol, event.market_cap_text)
         try:
             summary = process_company(event, cfg, state, args.dry_run)
-            notify.notify(method, f"Published: {event.name} {event.fiscal}", summary)
+            notify.notify(method, f"Published: {event.name} {event.fiscal or ''}", summary)
         except Exception as exc:  # noqa: BLE001
             failures += 1
             tb = traceback.format_exc()
             log.error("Failed %s: %s\n%s", event.ticker, exc, tb)
             State(cfg.path(cfg.storage.state_db)).upsert(
-                f"{event.ticker}|{event.date}|{event.fiscal}", status="failed", error=str(exc)[:2000])
-            notify.notify(method, f"FAILED: {event.name}", f"{exc}\n\n{tb[-1500:]}")
+                f"{event.ticker}|{event.date}|{event.fiscal}",
+                status="dry-run-failed" if args.dry_run else "failed",  # dry runs don't block picks
+                error=str(exc)[:2000])
+            _status(cfg).update(f"{event.ticker}|{event.date}|{event.fiscal}",
+                                last_error=str(exc)[:500])
+            notify.notify(method, f"FAILED: {event.name}",
+                          f"{exc}\n\nIt won't be picked again automatically. Retry with:\n"
+                          f"python -m e2v.pipeline run --ticker {event.ticker} --date {event.date}"
+                          f"\n\n{tb[-1500:]}")
     return 1 if failures else 0
 
 
@@ -143,7 +209,11 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--session", choices=["AM", "PM"], default=None)
         if name == "run":
             sp.add_argument("--dry-run", action="store_true")
-            sp.add_argument("--ticker", help="force a specific TSX ticker")
+            group = sp.add_mutually_exclusive_group()
+            group.add_argument("--ticker", help="force a specific TSX ticker")
+            group.add_argument("--first", action="store_true",
+                               help="test: process the first company on the calendar, ignoring "
+                                    "date/importance/market-cap filters")
     sub.add_parser("auth-youtube")
     args = p.parse_args(argv)
 
