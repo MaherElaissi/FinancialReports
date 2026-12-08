@@ -26,6 +26,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -217,7 +218,7 @@ def queue(cfg, day: dt.date, session: str | None, status: ReportStatus,
           now: dt.datetime | None = None) -> list[dict]:
     """Rows to work on now: due, not finished; reports already under way first.
 
-    With `now` (runs without --session, e.g. the retry after a NotebookLM reset), today's
+    With `now` (runs without --session: the every-5-hours run and the retry), today's
     reports are only due once their release time has passed.
     """
     due = []
@@ -456,20 +457,55 @@ class Job:
         dashboard.write(self.cfg)
 
 
+def _lock(cfg):
+    """Exclusive lock for the duration of a run, or None if another run holds it.
+
+    The every-5-hours task and the usage-reset retry can start at the same time; two runs
+    working on the same report would create two notebooks. The OS frees the lock if the
+    process dies, so a crashed run never blocks the next one.
+    """
+    path = cfg.path(cfg.storage.state_db).parent / "run.lock"
+    fh = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
 def _recorded(name: str, body):
     """Run `body(cfg, args, job)` as a recorded job: ok / errors / nothing to do / crashed."""
     def cmd(cfg, args) -> int:
         flags = [f"--{k.replace('_', '-')} {v}" for k, v in vars(args).items()
                  if k in ("session", "ticker", "date") and v]
-        flags += [f"--{k.replace('_', '-')}" for k in ("first", "dry_run", "retry")
+        flags += [f"--{k.replace('_', '-')}" for k in ("first", "dry_run")
                   if getattr(args, k, False)]
+        if getattr(args, "label", None):
+            flags.append(f"--label {args.label}")
         job = Job(cfg, State(cfg.path(cfg.storage.state_db)), " ".join([name, *flags]))
+        lock = _lock(cfg)
+        if lock is None:
+            job.note("*", "skipped: another run is still in progress")
+            job.finish("skipped")
+            log.info("Another run is still in progress - nothing to do")
+            return 0
         try:
             code = body(cfg, args, job)
         except BaseException as exc:
             job.note("*", f"crashed: {exc}")
             job.finish("crashed")
             raise
+        finally:
+            lock.close()
         notes = [n for n in job.state.jobs(1)[0]["notes"] if n["key"] != "*"]
         waited = notes and all(n["outcome"].startswith("waiting") for n in notes)
         job.finish("errors" if code else "waiting" if waited else "ok" if notes else "nothing to do")
@@ -644,8 +680,8 @@ def main(argv: list[str] | None = None) -> int:
             group = sp.add_mutually_exclusive_group()
             group.add_argument("--ticker", help="force one TSX ticker (also retries a failed one); "
                                                 "with --date, the report on that date")
-            sp.add_argument("--retry", action="store_true",
-                            help="label for the run started by the NotebookLM-reset task")
+            sp.add_argument("--label", help="which scheduled task started the run (Every5h, "
+                                            "Retry); shown on the dashboard, names the log")
             group.add_argument("--first", action="store_true",
                                help="test: process the first company on the calendar, ignoring "
                                     "date/importance/market-cap filters")

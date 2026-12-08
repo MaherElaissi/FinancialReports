@@ -53,7 +53,7 @@ python -m e2v.pipeline calendar      # live: calendars + what the next run would
 ```powershell
 python -m e2v.pipeline -v run --ticker NA --date 2026-12-04 --dry-run   # full run, no upload
 # check data/runs/2026-12-04_NA/: PDFs, explainer.mp4, short.mp4, *_metadata.json, facts.md
-python -m e2v.pipeline run --session AM                                 # real run
+python -m e2v.pipeline run                                              # real run
 ```
 
 Check `data/ir_sources.yaml`. The seeded bank URLs are **unverified**, so open each once in a browser and fix it if needed. Auto-discovered entries get appended with `verified: false`.
@@ -91,16 +91,24 @@ Opens `data/dashboard.html`: when each job ran, how long it took and what it did
 ## 4. Schedule it
 
 ```powershell
-.\scripts\register_tasks.ps1    # weekdays 08:00 (AM releases) and 18:00 (PM releases), local time
+.\scripts\register_tasks.ps1    # FinancialReports-Every5h: every 5 hours, from the next full hour
 ```
 
-The PC must be on and logged in. Logs are written to `data/logs/`.
+Every 5 hours matches NotebookLM's five-hour usage window. Each run continues every unfinished report; today's reports are only taken once released (`selection.release_times`, 07:30 / 17:30). Runs also happen on weekends: then they just finish uploads and retries. A run missed while the PC was off or asleep starts as soon as it's back, and runs also start on battery. Only one run works at a time (`data/run.lock`); a run that starts while another is going does nothing and shows as `skipped` on the dashboard.
 
-**Runs when NotebookLM usage resets.** If a run ends with reports still waiting because NotebookLM's five-hour usage is above `video.max_usage_percent`, it registers a one-time task, `FinancialReports-Retry`, for 5 minutes after the usage resets (`retry_margin_minutes`). That run does the same, so new videos keep coming without you starting anything, until `max_companies_per_day` is reached (the next morning's run continues). The retry only takes today's reports once they are released (`selection.release_times`, 07:30 / 17:30). It logs to `data/logs/<date>_Retry.log` and shows on the dashboard. Turn it off with `retry_after_usage_reset: false`. `Get-ScheduledTask FinancialReports-Retry | Get-ScheduledTaskInfo` shows when it will run next.
+The PC must be on and you must be signed in (a locked screen is fine). Logs are written to `data/logs/<date>_Every5h.log`.
+
+Check the next runs:
+
+```powershell
+Get-ScheduledTask -TaskName 'FinancialReports*' | Get-ScheduledTaskInfo | Select-Object TaskName, NextRunTime, LastRunTime, LastTaskResult
+```
+
+**Runs when NotebookLM usage resets.** If a run ends with reports still waiting because NotebookLM's five-hour usage is above `video.max_usage_percent`, it registers a one-time task, `FinancialReports-Retry`, for 5 minutes after the usage resets (`retry_margin_minutes`). That run does the same, so new videos keep coming without you starting anything, until `max_companies_per_day` is reached (the next day's runs continue). It helps when the usage resets before the next 5-hour run. The retry only takes today's reports once they are released (`selection.release_times`, 07:30 / 17:30). It logs to `data/logs/<date>_Retry.log` and shows on the dashboard. Turn it off with `retry_after_usage_reset: false`. `Get-ScheduledTask FinancialReports-Retry | Get-ScheduledTaskInfo` shows when it will run next.
 
 ## 5. Move to GCP later
 
-- **Cloud Run Job** from the included `Dockerfile` (it has ffmpeg and Chromium) and **Cloud Scheduler** with 2 cron triggers (`--session AM` / `--session PM`). Set the task timeout to about 2 hours, since NotebookLM videos take 5–30 min each.
+- **Cloud Run Job** from the included `Dockerfile` (it has ffmpeg and Chromium) and **Cloud Scheduler** with a cron trigger every 5 hours (`run --label Every5h`). Set the task timeout to about 2 hours, since NotebookLM videos take 5–30 min each.
 - **Secret Manager** for `.env` values, `youtube_token.json` and the NotebookLM auth state. For headless NotebookLM auth, see `notebooklm login --master-token` in the notebooklm-py docs. That token is a full-account credential, which is another reason to use the dedicated account.
 - Move `data/state.db` to **Firestore** or a GCS bucket, because the Cloud Run filesystem is temporary.
 - YouTube and NotebookLM are separate consumer products. Being on GCP doesn't remove any OAuth step.

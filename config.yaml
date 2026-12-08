@@ -13,7 +13,7 @@ selection:
   max_companies_per_day: 2     # ... and per day (NotebookLM quota). Uploading videos that
                                # already exist, or waiting for ones generating, is not limited
   max_attempts: 3              # failed runs per report before it is marked "failed"
-  release_times: {AM: "07:30", PM: "17:30"}  # runs without --session (the retry) only take
+  release_times: {AM: "07:30", PM: "17:30"}  # scheduled runs (every 5 h, retry) only take
                                # today's reports after these local times (unknown session = AM)
   min_importance: 1            # Trading Economics star level (3 = "High Market Impact"); 1 = any,
                                # so market cap decides (Yahoo rates $1-10B companies 2 stars)

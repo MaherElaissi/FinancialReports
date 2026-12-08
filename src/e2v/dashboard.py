@@ -62,7 +62,8 @@ def _job_result(job: dict) -> tuple[str, str]:
         age = dt.datetime.now() - dt.datetime.fromisoformat(job["started_at"])
         return ("Running", "info") if age < dt.timedelta(hours=STALE_HOURS) else ("Interrupted", "bad")
     r = job["result"] or ""
-    tone = {"ok": "ok", "nothing to do": "muted", "waiting": "muted", "errors": "warn"}.get(r, "bad")
+    tone = {"ok": "ok", "nothing to do": "muted", "waiting": "muted", "skipped": "muted",
+            "errors": "warn"}.get(r, "bad")
     return r.capitalize(), tone
 
 
@@ -92,10 +93,10 @@ def _video_cell(row: dict, kind: str) -> str:
 
 
 def _log_link(job: dict, logs_dir: Path) -> str:
-    m = re.search(r"--session (AM|PM)|--(retry)", job["command"] or "")
+    m = re.search(r"--(?:session|label) (\w+)", job["command"] or "")
     if not m:
         return ""
-    name = f"{job['started_at'][:10]}_{m.group(1) or 'Retry'}.log"
+    name = f"{job['started_at'][:10]}_{m.group(1)}.log"
     return _link(f"logs/{name}", "log") if (logs_dir / name).exists() else ""
 
 

@@ -7,3 +7,5 @@ __pycache__/
 .venv/
 data/report_status.csv
 data/dashboard.html
+data/logs/
+data/run.lock

@@ -62,7 +62,7 @@ def _synced(tmp_path, monkeypatch, day, **sel):
 def _args(**kw):
     from e2v import pipeline
 
-    base = {"date": "2026-12-04", "session": None, "ticker": None, "first": False,
+    base = {"date": "2026-12-04", "session": None, "ticker": None, "first": False, "label": None,
             "dry_run": False}
     return pipeline.argparse.Namespace(**{**base, **kw})
 
@@ -446,3 +446,19 @@ def test_runs_without_session_wait_for_todays_release(tmp_path, monkeypatch):
     later = [r["key"] for r in pipeline.queue(cfg, day, None, status, dt.datetime(2026, 12, 4, 9, 0))]
     assert "NA|2026-12-04" not in early and "RY|2026-12-03" in early  # NA (AM) not out at 04:14
     assert "NA|2026-12-04" in later
+
+
+def test_only_one_run_at_a_time(tmp_path, monkeypatch):
+    from e2v import pipeline
+
+    cfg, status = _synced(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: None)
+    held = pipeline._lock(cfg)  # another run is going
+    assert held is not None and pipeline._lock(cfg) is None
+    assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
+    job = pipeline.State(tmp_path / "state.db").jobs(1)[0]
+    assert job["result"] == "skipped" and job["command"].endswith("--label Every5h")
+    held.close()  # that run ended: the next one works
+    assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
+    assert pipeline.State(tmp_path / "state.db").jobs(1)[0]["result"] != "skipped"
