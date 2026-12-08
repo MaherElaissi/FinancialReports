@@ -65,7 +65,7 @@ If activation fails with "running scripts is disabled", run `Set-ExecutionPolicy
 ### Run the job now
 
 ```powershell
-notebooklm auth check --test                       # NotebookLM still signed in? If not: notebooklm login
+python -m e2v.pipeline check                       # can it reach NotebookLM, Gemini and YouTube?
 python -m e2v.pipeline sync                        # only updates the queue and shows what the run would do
 python -m e2v.pipeline run                         # the job, in this window
 ```
@@ -76,6 +76,23 @@ Or start the scheduled task, which runs the same job in the background and logs 
 Start-ScheduledTask -TaskName 'FinancialReports-Every5h'
 Get-Content data\logs\$(Get-Date -Format yyyy-MM-dd)_Every5h.log -Tail 20 -Wait   # follow it; Ctrl+C to stop
 ```
+
+### Check the connections
+
+`python -m e2v.pipeline check` makes one small real request to each service with the job's own credentials, and creates or uploads nothing:
+
+```
+OK    NotebookLM signed in; five-hour usage 62% (resets Tue 14:09), weekly 5%: a report waits for the reset
+FAIL  Gemini     429 RESOURCE_EXHAUSTED. ...
+      fix: check GEMINI_API_KEY in .env and the key's quota at https://aistudio.google.com
+OK    YouTube    channel 'Financial Reports' (UC...)
+```
+
+- **NotebookLM**: signed in, plus the five-hour and weekly usage.
+- **Gemini**: a Google Search grounded request, the kind used for news links and IR page discovery. If only that fails, the message says the key itself still works.
+- **YouTube**: the token is valid (refreshed if needed) and belongs to `youtube.channel_name`.
+
+Each `FAIL` line says how to fix it. The command exits 1 if anything failed. Check only some services with `check gemini youtube`, and add `-v` (`python -m e2v.pipeline -v check`) to see the requests and full errors.
 
 ### Try one report first
 

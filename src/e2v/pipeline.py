@@ -690,6 +690,9 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--date", required=True, help="report date YYYY-MM-DD (the run folder's date)")
     up.add_argument("--dry-run", action="store_true", help="only write the metadata files")
     sub.add_parser("auth-youtube")
+    ck = sub.add_parser("check", help="test the connection to NotebookLM, Gemini and YouTube")
+    ck.add_argument("only", nargs="*", type=str.lower, metavar="notebooklm|gemini|youtube",
+                    help="only these services (default: all)")
     sub.add_parser("dashboard", help="rebuild data/dashboard.html and open it in the browser")
     args = p.parse_args(argv)
 
@@ -711,6 +714,12 @@ def main(argv: list[str] | None = None) -> int:
         print(path)
         webbrowser.open(path.as_uri())
         return 0
+    if args.cmd == "check":
+        from .check import run_checks
+
+        if not args.verbose:  # the result lines are the output; -v shows requests and tracebacks
+            logging.getLogger().setLevel(logging.WARNING)
+        return run_checks(cfg, args.only)
     if args.cmd == "auth-youtube":
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
                                   cfg.path(cfg.youtube.token_file), interactive=True)
