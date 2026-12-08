@@ -104,6 +104,16 @@ python -m e2v.pipeline run                                              # real r
 
 Check `data/ir_sources.yaml`. The seeded bank URLs are **unverified**, so open each once in a browser and fix it if needed. Auto-discovered entries get appended with `verified: false`.
 
+Two optional settings per company, for sites that block the job or build their page with JavaScript (BMO needs both):
+
+```yaml
+BMO:
+  name: Bank of Montreal
+  ir_url: https://www.bmo.com/main/about-bmo/banking/investor-relations/financial-information
+  user_agent: Mozilla/5.0   # sent for the page and the PDF downloads (default: a Chrome one)
+  render: true              # open the page in the headless browser instead of a plain request
+```
+
 **Which PDFs are used:** every PDF on the IR page for the report's quarter, e.g. for RBC Q4 2026: `2026q4release`, `2026q4speech`, `2026q4slides`, `irdeck2026q4`, `2026q4strategicupdate`, `2026q4pillar3` and, for a Q4, that year's annual report (`ar_2026_e`). The quarter comes from the calendar, or else is the newest one named on the page; if those PDFs are more than 45 days older than the report date, the results are treated as not posted yet. French versions, proxy circulars, AIF and ESG reports are left out. Up to `documents.max_pdfs_per_company` (12). If no link names a quarter, the older keyword ranking is used.
 
 ### How a run decides what to do: `data/report_status.csv`

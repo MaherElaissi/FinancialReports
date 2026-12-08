@@ -25,7 +25,7 @@ GOOD = {
 }
 BAD = ("annual-information", "aif", "proxy", "circular", "sustainab", "esg", "climate",
        "fact-sheet", "prospectus", "notice", "dividend", "glossary",
-       "transcript", "french", "_fr", "-fr.", "/fr/")
+       "transcript", "invite", "invitation", "french", "_fr", "-fr.", "/fr/")
 QUARTER_WORDS = {"Q1": ("q1", "first"), "Q2": ("q2", "second"), "Q3": ("q3", "third"),
                  "Q4": ("q4", "fourth")}
 
@@ -42,22 +42,30 @@ def save_source(path: Path, ticker: str, name: str, url: str) -> None:
     path.write_text(yaml.safe_dump(data, sort_keys=True, allow_unicode=True), encoding="utf-8")
 
 
-def _get_html(url: str, playwright_fallback: bool) -> str:
+def _get_html(url: str, playwright_fallback: bool, ua: str = UA, render: bool = False) -> str:
+    """The IR page's HTML. `render` (ir_sources.yaml) skips the plain GET for pages that only
+    list their documents after JavaScript runs; `ua` is that site's User-Agent."""
     html = ""
-    try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=30)
-        r.raise_for_status()
-        html = r.text
-    except requests.RequestException as exc:
-        log.warning("GET %s failed: %s", url, exc)
-    if playwright_fallback and html.lower().count(".pdf") < 2:
+    if not render:
+        try:
+            r = requests.get(url, headers={"User-Agent": ua}, timeout=30)
+            r.raise_for_status()
+            html = r.text
+        except requests.RequestException as exc:
+            log.warning("GET %s failed: %s", url, exc)
+    if render or (playwright_fallback and html.lower().count(".pdf") < 2):
         try:
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
                 browser = p.chromium.launch()
-                page = browser.new_page(user_agent=UA)
-                page.goto(url, wait_until="networkidle", timeout=60_000)
+                page = browser.new_page(user_agent=ua)
+                # Not "networkidle": pages with trackers (bmo.com) never get there.
+                page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=10_000)
+                except Exception:  # noqa: BLE001 - still busy: take what has loaded
+                    pass
                 html = page.content()
                 browser.close()
         except Exception as exc:  # noqa: BLE001
@@ -156,22 +164,22 @@ def find_pdf_links(html: str, base_url: str, fiscal: str | None, day: dt.date) -
     return [r for r in ranked if r[0] >= 5]
 
 
-def last_modified(url: str) -> dt.date | None:
+def last_modified(url: str, ua: str = UA) -> dt.date | None:
     try:
-        r = requests.head(url, headers={"User-Agent": UA}, timeout=30, allow_redirects=True)
+        r = requests.head(url, headers={"User-Agent": ua}, timeout=30, allow_redirects=True)
         lm = r.headers.get("Last-Modified")
         return email.utils.parsedate_to_datetime(lm).date() if lm else None
     except Exception:  # noqa: BLE001
         return None
 
 
-def download_pdf(url: str, dest_dir: Path, max_mb: int) -> Path | None:
+def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA) -> Path | None:
     name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(urlparse(url).path).name or "doc.pdf")[-120:]
     dest = dest_dir / name
     if dest.exists() and dest.read_bytes()[:5].startswith(b"%PDF"):  # from an earlier run
         return dest
     try:
-        with requests.get(url, headers={"User-Agent": UA}, timeout=120, stream=True) as r:
+        with requests.get(url, headers={"User-Agent": ua}, timeout=120, stream=True) as r:
             r.raise_for_status()
             size = 0
             with open(dest, "wb") as fh:
@@ -213,7 +221,8 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path
     dcfg = cfg.documents
     src_file = cfg.path(dcfg.ir_sources_file)
     sources = load_sources(src_file)
-    ir_url = (sources.get(event.ticker) or {}).get("ir_url")
+    source = sources.get(event.ticker) or {}
+    ir_url = source.get("ir_url")
     tried = set()
 
     for attempt in ("configured", "discovered"):
@@ -226,14 +235,17 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path
         if not ir_url or ir_url in tried:
             continue
         tried.add(ir_url)
+        # Per-site options in ir_sources.yaml, for the configured page only.
+        opts = source if attempt == "configured" else {}
+        ua, render = opts.get("user_agent") or UA, bool(opts.get("render"))
         log.info("Scanning IR page (%s): %s", attempt, ir_url)
-        html = _get_html(ir_url, dcfg.get("use_playwright_fallback", True))
+        html = _get_html(ir_url, dcfg.get("use_playwright_fallback", True), ua, render)
         period, links = find_period_links(html, ir_url, event.fiscal, event.fiscal_year,
                                           event.date)
         if links and not (event.fiscal and event.fiscal_year):
             # The period (or its year) came from the page itself: if those documents are old,
             # this report's results are not posted yet and we would summarize the last one.
-            changed = last_modified(links[0])
+            changed = last_modified(links[0], ua)
             if changed and changed < event.date - dt.timedelta(days=45):
                 log.warning("Newest documents on %s (%s %s) date from %s - results for %s not "
                             "posted yet?", ir_url, period[1], period[0], changed, event.date)
@@ -244,7 +256,7 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path
             links = [h for _, h in find_pdf_links(html, ir_url, event.fiscal, event.date)]
         pdfs, urls = [], []
         for href in links:
-            p = download_pdf(href, run_dir, dcfg.get("max_pdf_mb", 150))
+            p = download_pdf(href, run_dir, dcfg.get("max_pdf_mb", 150), ua)
             if p:
                 pdfs.append(p)
                 urls.append(href)

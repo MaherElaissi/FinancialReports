@@ -462,3 +462,37 @@ def test_only_one_run_at_a_time(tmp_path, monkeypatch):
     held.close()  # that run ended: the next one works
     assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
     assert pipeline.State(tmp_path / "state.db").jobs(1)[0]["result"] != "skipped"
+
+
+def test_ir_source_user_agent_and_render(tmp_path, monkeypatch):
+    """ir_sources.yaml user_agent / render reach the page fetch and the PDF downloads."""
+    from e2v import collector
+
+    cfg = _cfg(tmp_path)
+    src = tmp_path / "ir_sources.yaml"
+    src.write_text("BMO:\n  name: Bank of Montreal\n  ir_url: https://bmo.example/ir\n"
+                   "  user_agent: Mozilla/5.0\n  render: true\n", encoding="utf-8")
+    cfg["documents"] = {**cfg["documents"], "ir_sources_file": str(src)}
+    seen = {}
+    page = ('<a href="/q/2026-q4/Q426-EarningsRelease-en.pdf">Q4 2026 release</a>'
+            '<a href="/q/2026-q4/Q4_26_Invite.pdf">Q4 2026 call invitation</a>')
+
+    def fake_html(url, fallback, ua, render):
+        seen.update(page_ua=ua, render=render)
+        return page
+
+    def fake_download(url, dest, max_mb, ua):
+        seen.setdefault("downloads", []).append((url.rsplit("/", 1)[1], ua))
+        p = dest / url.rsplit("/", 1)[1]
+        p.write_bytes(b"%PDF-")
+        return p
+    monkeypatch.setattr(collector, "_get_html", fake_html)
+    monkeypatch.setattr(collector, "download_pdf", fake_download)
+    from e2v import pipeline
+
+    event = pipeline.event_from_row({"key": "BMO|2026-12-02", "symbol": "BMO.TO",
+                                     "company": "Bank of Montreal", "earnings_date": "2026-12-02",
+                                     "period": "Q4 2026"})
+    pdfs, url, _ = collector.collect_documents(event, cfg, tmp_path)
+    assert seen["page_ua"] == "Mozilla/5.0" and seen["render"] is True
+    assert seen["downloads"] == [("Q426-EarningsRelease-en.pdf", "Mozilla/5.0")]  # no invitation
