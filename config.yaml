@@ -9,11 +9,13 @@ timezone: America/Toronto
 selection:
   window: month                # calendar lookback: month = from the 1st of this month, today = today only
   lookahead_days: 7            # also add reports coming up in the next N days (stage "scheduled")
-  max_companies_per_run: 1     # reports that need NEW videos per run (1 report = 2 videos);
-                               # uploading videos that already exist is not limited
+  max_companies_per_run: 2     # reports that start NEW videos per run (1 report = 2 videos)
+  max_companies_per_day: 2     # ... and per day (NotebookLM quota). Uploading videos that
+                               # already exist, or waiting for ones generating, is not limited
   max_attempts: 3              # failed runs per report before it is marked "failed"
-  min_importance: 3            # Trading Economics star level; 3 = "High Market Impact"
-  min_market_cap: 10000000000  # CAD/USD as shown on the calendar ($10B)
+  min_importance: 1            # Trading Economics star level (3 = "High Market Impact"); 1 = any,
+                               # so market cap decides (Yahoo rates $1-10B companies 2 stars)
+  min_market_cap: 1000000000   # CAD/USD as shown on the calendar ($1B)
   symbol_suffix: ":CN"         # Canadian listings only (skips e.g. LULU:US)
 
 documents:
@@ -36,6 +38,8 @@ video:
   style: AUTO_SELECT           # AUTO_SELECT, CLASSIC, WHITEBOARD, ...
   formats: [EXPLAINER, SHORT]
   timeout_seconds: 3600
+  max_usage_percent: 30        # only start a report's videos while NotebookLM's five-hour usage
+                               # (`notebooklm usage`) is below this; explainer + short cost ~70%
   notebooklm_profile: null     # notebooklm-py profile name (use a dedicated Google account)
 
 llm:

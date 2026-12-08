@@ -70,8 +70,14 @@ def fetch_events(cfg, day: dt.date, until: dt.date | None = None) -> list:
         days = [start + dt.timedelta(n) for n in range((until - start).days + 1)]
         days = [d for d in days if d.weekday() < 5 or d == day]
         try:
-            seen = {(e.ticker, e.date) for e in events}
-            events += [e for e in fetch_yahoo(yahoo_url, days) if (e.ticker, e.date) not in seen]
+            # Trading Economics drops the class dot (EMPA); Yahoo keeps it (EMP.A = EMP-A.TO).
+            seen = {(e.ticker.replace(".", ""), e.date): e for e in events}
+            for y in fetch_yahoo(yahoo_url, days):
+                te = seen.get((y.ticker.replace(".", ""), y.date))
+                if te is None:
+                    events.append(y)
+                elif "." in y.ticker and "." not in te.ticker:
+                    te.symbol = y.symbol
         except Exception as exc:  # noqa: BLE001
             log.warning("Yahoo calendar failed: %s", exc)
     if not events:
@@ -131,6 +137,45 @@ def missing_videos(cfg, row: dict, state: State) -> list[str]:
     run_dir = _run_dir(cfg, event)
     return [f for f in cfg.video.formats
             if KINDS[f] not in uploads and not (run_dir / f"{KINDS[f]}.mp4").exists()]
+
+
+def new_videos(cfg, row: dict, state: State) -> list[str]:
+    """Missing formats that no earlier run started generating (those need NotebookLM quota)."""
+    tasks = state.get(row["key"])["tasks"]
+    return [f for f in missing_videos(cfg, row, state) if f not in tasks]
+
+
+def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
+    """Why a report may not start new videos now, or None when it may.
+
+    - at most selection.max_companies_per_day reports per day (a report started earlier
+      today and resumed now does not count twice);
+    - NotebookLM's five-hour usage must be under video.max_usage_percent, so both videos
+      of the report fit in what is left.
+    """
+    per_day = int(cfg.selection.get("max_companies_per_day", 2))
+    started = state.generated_on(day) - {key}
+    if len(started) >= per_day:
+        return f"{len(started)} reports already started today (max_companies_per_day={per_day})"
+    limit = cfg.video.get("max_usage_percent")
+    if limit is None:
+        return None
+    from .videogen_notebooklm import get_usage  # lazy: heavy import
+
+    try:
+        usage = get_usage(cfg.video)
+    except Exception as exc:  # noqa: BLE001 - NotebookLM itself still refuses when out of quota
+        log.warning("Could not read NotebookLM usage, continuing without the check: %s", exc)
+        return None
+    log.info("NotebookLM usage: %.0f%% of the five-hour limit (resets %s), %.0f%% weekly; "
+             "the videos cost about %.0f%%", usage.used_percent, usage.resets_at,
+             usage.weekly_used_percent, usage.video_cost_percent)
+    if usage.used_percent >= float(limit):
+        return (f"NotebookLM usage is {usage.used_percent:.0f}% (must be under {limit}%), "
+                f"resets {usage.resets_at}")
+    if not usage.sufficient:
+        return "NotebookLM reports not enough quota for the videos"
+    return None
 
 
 def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent]:
@@ -405,15 +450,22 @@ def cmd_run(cfg, args) -> int:
     if not rows:
         log.info("Nothing to process for %s (session=%s)", day, args.session)
         return 0
-    budget = int(cfg.selection.get("max_companies_per_run", 1))
+    budget = int(cfg.selection.get("max_companies_per_run", 2))
     failures = 0
     for row in rows:
-        # Uploading finished videos is free; making videos uses the NotebookLM daily quota.
-        if missing_videos(cfg, row, state):
+        # Uploading finished videos, or waiting for videos already generating, is free.
+        # Starting videos uses the NotebookLM quota: check the limits first.
+        if new_videos(cfg, row, state):
             if budget <= 0:
                 log.info("Leaving %s for a later run (max_companies_per_run reached)", row["key"])
                 continue
+            reason = quota_blocker(cfg, row["key"], day, state)
+            if reason:
+                log.info("Leaving %s for a later run: %s", row["key"], reason)
+                status.update(row["key"], last_error=f"waiting: {reason}")
+                continue
             budget -= 1
+            state.upsert(row["key"], generation_day=str(day))
         failures += not _attempt(row, cfg, state, status, args.dry_run)
     return 1 if failures else 0
 

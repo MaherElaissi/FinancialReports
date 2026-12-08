@@ -22,6 +22,8 @@ class State:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
         if "tasks" not in cols:
             self.db.execute("ALTER TABLE runs ADD COLUMN tasks TEXT DEFAULT '{}'")
+        if "generation_day" not in cols:  # day the report last started NotebookLM videos
+            self.db.execute("ALTER TABLE runs ADD COLUMN generation_day TEXT")
         # Keys used to be TICKER|DATE|FISCAL; they are now TICKER|DATE.
         for (old,) in self.db.execute("SELECT key FROM runs WHERE key LIKE '%|%|%'").fetchall():
             new = "|".join(old.split("|")[:2])
@@ -40,6 +42,11 @@ class State:
         d["uploads"] = json.loads(d.get("uploads") or "{}")
         d["tasks"] = json.loads(d.get("tasks") or "{}")
         return d
+
+    def generated_on(self, day) -> set[str]:
+        """Reports that started NotebookLM videos on `day` (counts toward the daily limit)."""
+        return {r[0] for r in self.db.execute(
+            "SELECT key FROM runs WHERE generation_day=?", (str(day),))}
 
     def uploads(self, key: str) -> dict:
         return self.get(key)["uploads"]

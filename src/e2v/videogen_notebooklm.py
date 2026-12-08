@@ -152,6 +152,42 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
         return result
 
 
+@dataclass
+class Usage:
+    used_percent: float          # five-hour window: the one a day's videos run into
+    weekly_used_percent: float
+    resets_at: str
+    video_cost_percent: float    # NotebookLM's estimate for the formats asked for
+    sufficient: bool             # NotebookLM says it has quota for each of them
+
+
+async def _usage(profile: str | None, formats: list[str]) -> Usage:
+    from notebooklm import NotebookLMClient
+    from notebooklm.types import UsageActionKind, UsageWindowKind
+
+    kinds = {"EXPLAINER": UsageActionKind.VIDEO_OVERVIEW, "BRIEF": UsageActionKind.VIDEO_OVERVIEW,
+             "SHORT": UsageActionKind.SHORTS_VIDEO}
+    kwargs = {"profile": profile} if profile else {}
+    async with NotebookLMClient.from_storage(**kwargs) as client:
+        summary = await client.settings.get_usage()
+    if not summary.available:
+        raise RuntimeError(f"NotebookLM usage meter not available ({summary.status})")
+    windows = {w.kind: w for w in summary.windows}
+    actions = {a.kind: a for a in summary.actions}
+    wanted = [actions[kinds[f]] for f in formats if kinds.get(f) in actions]
+    five = windows[UsageWindowKind.FIVE_HOUR]
+    return Usage(used_percent=five.used_percent,
+                 weekly_used_percent=windows[UsageWindowKind.WEEKLY].used_percent,
+                 resets_at=five.resets_at.astimezone().strftime("%Y-%m-%d %H:%M"),
+                 video_cost_percent=sum(a.estimated_cost_percent or 0 for a in wanted),
+                 sufficient=all(a.has_sufficient_quota for a in wanted))
+
+
+def get_usage(vcfg, formats: list[str] | None = None) -> Usage:
+    """Current NotebookLM usage (the meter `notebooklm usage` shows)."""
+    return asyncio.run(_usage(vcfg.get("notebooklm_profile"), list(formats or vcfg.formats)))
+
+
 def generate_videos(title, pdfs, urls, prompt, vcfg, out_dir: Path, formats: list[str] | None = None,
                     notebook_id: str | None = None, tasks: dict[str, str] | None = None,
                     want_facts: bool = True, on_status=lambda **fields: None,

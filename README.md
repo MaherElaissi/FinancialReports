@@ -5,7 +5,7 @@ Daily pipeline: **earnings calendars â†’ status file (one row per TSX report) â†
 ```
 calendar_te.py   parse https://tradingeconomics.com/canada/earnings (plain HTML, no browser needed)
 calendar_yahoo.py parse https://ca.finance.yahoo.com/calendar/earnings (Playwright; merged with the above)
-selector.py      ":CN" + "High Market Impact" star + market cap -> report goes into the status file
+selector.py      ":CN" + market cap ($1B+) -> report goes into the status file
 collector.py     IR page (data/ir_sources.yaml, auto-discovered if missing) -> every PDF of the report's quarter
 llm.py           Gemini + Google Search grounding: news links, IR discovery, JSON metadata
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
@@ -73,7 +73,7 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 | `uploading` | upload interrupted | uploads only the video(s) not on YouTube yet |
 | `done` / `failed` / `skip` | finished | nothing |
 
-- `max_companies_per_run` limits reports that need **new videos** (NotebookLM quota). Uploading videos that already exist is not limited.
+- **NotebookLM quota:** a report only starts new videos when fewer than `selection.max_companies_per_day` (2) reports started today and NotebookLM's five-hour usage (`notebooklm usage`) is under `video.max_usage_percent` (30%); an explainer + Short cost about 70%. Otherwise it waits for a later run (`last_error` says why). `max_companies_per_run` (2) also applies. Uploading videos that already exist, or waiting for videos already generating, is not limited.
 - A failed run adds 1 to `attempts`; the next run continues from the same stage. After `selection.max_attempts` (3) the row becomes `failed`. Retry it with `python -m e2v.pipeline run --ticker TD --date 2026-12-03`, or clear `stage` and `attempts` in the CSV.
 - You can add a report by hand: a row with `symbol` (e.g. `RY.TO`), `company` and `earnings_date` is enough. Set `stage` to `skip` to leave one out.
 - Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.

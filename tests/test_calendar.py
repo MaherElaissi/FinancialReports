@@ -44,6 +44,7 @@ def _cfg(tmp_path, **sel):
     cfg["storage"] = {"runs_dir": str(tmp_path / "runs"), "state_db": str(tmp_path / "state.db"),
                       "status_file": str(tmp_path / "status.csv")}
     cfg["notify"] = {"method": "none"}
+    cfg["video"] = {**cfg["video"], "max_usage_percent": None}  # no live NotebookLM call
     return cfg
 
 
@@ -72,7 +73,7 @@ def test_sync_adds_window_and_lookahead(tmp_path, monkeypatch):
     day = dt.date(2026, 12, 4)
     cfg, status = _synced(tmp_path, monkeypatch, day)
     rows = {r["key"]: r for r in status.rows()}
-    # DOL (Dec 10) is inside the 7-day lookahead: added, but it waits for its date.
+    # $1B+ only. DOL (Dec 10) is inside the 7-day lookahead: added, but waits for its date.
     assert rows["DOL|2026-12-10"]["stage"] == "scheduled"
     assert rows["NA|2026-12-04"]["stage"] == "pending" and rows["NA|2026-12-04"]["session"] == "AM"
     due = [r["key"].split("|")[0] for r in pipeline.queue(cfg, day, None, status)]
@@ -208,6 +209,42 @@ def test_process_report_resumes(tmp_path, monkeypatch):
     status.update(key, stage="pending")
     assert pipeline.process_report(status.get(key), cfg, state, status, dry_run=False) is None
     assert uploaded == ["explainer.mp4", "short.mp4"] and status.get(key)["stage"] == "done"
+
+
+def test_notebooklm_limits(tmp_path, monkeypatch):
+    """Max 2 reports a day, and only while NotebookLM usage is under 30%."""
+    from e2v import pipeline
+    from e2v import videogen_notebooklm as vg
+
+    day = dt.date(2026, 12, 4)
+    cfg, status = _synced(tmp_path, monkeypatch, day, max_companies_per_run=5,
+                          max_companies_per_day=2)
+    cfg["video"]["max_usage_percent"] = 30
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+    usage = {"used": 10.0}
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+        used_percent=usage["used"], weekly_used_percent=5, resets_at="2026-12-04 15:00",
+        video_cost_percent=73, sufficient=True))
+    done = []
+    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
+    assert pipeline.cmd_run(cfg, _args()) == 0
+    assert done == ["RY|2026-12-03", "TD|2026-12-03"]  # daily limit reached
+    assert "max_companies_per_day" in status.get("BMO|2026-12-02")["last_error"]
+    # Same day, later run: RY resumes (already counted), nothing new starts.
+    done.clear()
+    pipeline.cmd_run(cfg, _args())
+    assert done == ["RY|2026-12-03", "TD|2026-12-03"]
+    # Next day: usage too high -> wait.
+    done.clear()
+    usage["used"] = 45.0
+    pipeline.cmd_run(cfg, _args(date="2026-12-05"))
+    assert "RY|2026-12-03" not in done and "BMO|2026-12-02" not in done
+    assert "usage is 45%" in status.get("BMO|2026-12-02")["last_error"]
+    # A report whose videos are already generating does not need quota.
+    pipeline.State(tmp_path / "state.db").upsert("BMO|2026-12-02",
+                                                 tasks={"EXPLAINER": "t1", "SHORT": "t2"})
+    pipeline.cmd_run(cfg, _args(date="2026-12-05"))
+    assert "BMO|2026-12-02" in done
 
 
 def test_run_first_picks_first_calendar_row(tmp_path, monkeypatch):
