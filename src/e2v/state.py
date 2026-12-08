@@ -19,6 +19,15 @@ class State:
     def done_keys(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT key FROM runs WHERE status='done'")}
 
+    def picked_keys(self) -> set[str]:
+        """Companies that must not be picked again: finished runs, successful or failed.
+
+        'running' (crashed mid-run) and 'dry-run' rows can be picked again.
+        Retry a failed one by hand with `run --ticker X --date YYYY-MM-DD`.
+        """
+        return {r[0] for r in self.db.execute(
+            "SELECT key FROM runs WHERE status IN ('done', 'failed')")}
+
     def uploads(self, key: str) -> dict:
         row = self.db.execute("SELECT uploads FROM runs WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row and row[0] else {}

@@ -1,4 +1,29 @@
-<<< PASTE YOUR NOTEBOOKLM PROMPT HERE >>>
+Act as a senior equity research analyst. I will provide you with the latest quarterly earnings report
 
-You can use these placeholders, filled in automatically for each company:
-{company}  {ticker}  {fiscal}  {date}
+Analyze the provided text and break down your findings into the following sections:
+
+1. THE HEADLINE NUMBERS
+- Did the company beat, meet, or miss consensus estimates for Revenue and Earnings Per Share (EPS)? Give exact numbers and percentages.
+- What is management's updated forward guidance (raised, lowered, or reaffirmed)?
+
+2. REVENUE & SEGMENT HEALTH
+- Total revenue growth year-over-year (YoY) and quarter-over-quarter (QoQ).
+- Which business segments or products drove growth, and which lagged or declined?
+- Revenue quality: Is growth driven by organic demand, recurring streams, or one-time/acquired boosts?
+
+3. PROFITABILITY & MARGINS
+- Gross margin and operating margin trends compared to previous quarters.
+- Call out any unusual or one-time expenses/gains that skew the net income.
+
+4. BALANCE SHEET & CASH FLOW
+- Cash position, total debt levels, and any material changes in working capital.
+- Free cash flow (FCF) generation for the quarter.
+
+5. MANAGEMENT TONE & RED FLAGS
+- Evaluate management's tone (confident, defensive, evasive). 
+- List any evasive answers, hidden metrics, or glossed-over weaknesses.
+
+6. INVESTMENT STANCE (BUY / SELL / HOLD)
+- Provide a clear rationale for a Buy, Sell, or Hold recommendation based strictly on the data in this report.
+- Bullet the main "Bull Case" catalyst and the primary "Bear Case" risk discovered in this filing.
+- List 3 specific follow-up questions or missing data points I should check next 
