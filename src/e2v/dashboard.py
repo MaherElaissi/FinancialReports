@@ -118,8 +118,41 @@ def _checks_html(checks: dict[str, dict]) -> str:
     return "".join(out)
 
 
+def _until(at: dt.datetime, now: dt.datetime) -> str:
+    """'in 2h 05m' / 'in 12 min' / 'now'; the page's script keeps it current."""
+    mins = int((at - now).total_seconds() // 60)
+    if mins <= 0:
+        return "now"
+    return f"in {mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"in {mins} min"
+
+
+def _next_run_html(tasks: list[dict] | None, now: dt.datetime, running: bool) -> str:
+    """'Next run' tile: the soonest planned start of the FinancialReports-* scheduled tasks."""
+    if tasks is None:
+        return ('<div class="value">Unknown</div>'
+                '<div class="sub">Task Scheduler could not be read</div>')
+    planned = sorted((t for t in tasks if t["next"]), key=lambda t: t["next"])
+    if not planned:
+        return ('<div class="value bad-text">Not scheduled</div><div class="sub">run '
+                '<code>scripts\\register_tasks.ps1</code> to run the job every 5 hours</div>')
+    first = planned[0]
+    at = first["next"]
+    if at <= now:
+        when = (f'{_badge("Overdue", "warn")} starts as soon as the PC is awake'
+                if not running else "")
+    else:
+        when = f'<span class="until" data-at="{at.isoformat()}">{_e(_until(at, now))}</span>'
+    parts = [p for p in (when, _e(first["label"])) if p]
+    if running:
+        parts.insert(0, _badge("Running now", "info"))
+    later = "".join(f'<div class="dim">then {_e(_when(t["next"].isoformat()))}, {_e(t["label"])}'
+                    f'</div>' for t in planned[1:2])
+    return (f'<div class="value">{_e(_when(at.isoformat()))}</div>'
+            f'<div class="sub">{" · ".join(parts)}</div>{later}')
+
+
 def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
-           checks: dict[str, dict] | None = None) -> str:
+           checks: dict[str, dict] | None = None, tasks: list[dict] | None = None) -> str:
     rows = sorted(rows, key=lambda r: r.get("earnings_date") or "", reverse=True)
     counts: dict[str, int] = {}
     for r in rows:
@@ -133,8 +166,10 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
                      f'<div class="sub">{_badge(text, tone)} {_e(last["command"])}</div>')
     else:
         last_html = '<div class="value">Never</div><div class="sub">No run recorded yet</div>'
+    running = bool(last and _job_result(last)[0] == "Running")
     tiles = [
         ("Last run", last_html),
+        ("Next run", _next_run_html(tasks, now, running)),
         ("Published", f'<div class="value">{counts.get(DONE, 0)}</div>'
                       f'<div class="sub">reports on YouTube</div>'),
         ("In progress", f'<div class="value">{in_progress}</div>'
@@ -144,8 +179,9 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
         ("Failed", f'<div class="value{" bad-text" if counts.get(FAILED) else ""}">'
                    f'{counts.get(FAILED, 0)}</div><div class="sub">gave up after retries</div>'),
     ]
-    tiles_html = "".join(f'<div class="tile"><div class="label">{_e(t)}</div>{b}</div>'
-                         for t, b in tiles)
+    tiles_html = "".join(
+        f'<div class="tile{" when" if t in ("Last run", "Next run") else ""}">'
+        f'<div class="label">{_e(t)}</div>{b}</div>' for t, b in tiles)
 
     filters = [("all", "All", len(rows))] + [
         (s, STAGE_LABELS[s][0], counts[s]) for s in STAGE_LABELS if counts.get(s)]
@@ -202,7 +238,6 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
             f'<td>{_log_link(j, logs_dir)}</td></tr>')
     jobs_html = "".join(job_rows) or '<tr><td colspan="6" class="empty">No runs yet</td></tr>'
 
-    running = bool(last and _job_result(last)[0] == "Running")
     run_btn = ('<button class="btn" id="run-btn" type="button" disabled>Job running…</button>'
                if running else
                '<button class="btn" id="run-btn" type="button">Run job now</button>')
@@ -224,8 +259,10 @@ def write(cfg) -> Path | None:
     try:
         status = ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
         state = State(cfg.path(cfg.storage.state_db))
+        from .scheduler import task_runs
+
         page = render(status.rows(), state.jobs(40), path.parent / "logs", dt.datetime.now(),
-                      load_results(cfg))
+                      load_results(cfg), task_runs())
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(page, encoding="utf-8")
         return path
@@ -262,11 +299,11 @@ header {{ display: flex; justify-content: space-between; align-items: baseline; 
   gap: 8px; margin-bottom: 20px; }}
 h1 {{ font-size: 22px; margin: 0; }} h2 {{ font-size: 16px; margin: 32px 0 12px; }}
 .dim {{ color: var(--dim); font-size: 12px; }}
-.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }}
+.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }}
 .tile {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }}
 .label {{ color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }}
 .value {{ font-size: 24px; font-weight: 600; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }}
-.tile:first-child .value {{ font-size: 17px; }}
+.tile.when .value {{ font-size: 17px; }}
 .sub {{ color: var(--dim); font-size: 12px; }}
 .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }}
 table {{ width: 100%; border-collapse: collapse; }}
@@ -368,6 +405,17 @@ function serverAction(btnId, msgId, url, busyText, onOk) {{
     }}
   }});
 }}
+// "in 2h 05m" under Next run, kept current between reloads (also for the plain file).
+function untilText(at) {{
+  const mins = Math.floor((new Date(at) - new Date()) / 60000);
+  if (mins <= 0) return "now";
+  return mins >= 60 ? `in ${{Math.floor(mins / 60)}}h ${{String(mins % 60).padStart(2, "0")}}m` : `in ${{mins}} min`;
+}}
+function updateUntil() {{
+  document.querySelectorAll(".until[data-at]").forEach(el => el.textContent = untilText(el.dataset.at));
+}}
+updateUntil(); setInterval(updateUntil, 30000);
+
 serverAction("check-btn", "check-msg", "/api/check",
   "Checking NotebookLM, Gemini and YouTube… (about 10 s; if NotebookLM is signed out, "
   + "a Google sign-in window opens: sign in there)", () => location.reload());
