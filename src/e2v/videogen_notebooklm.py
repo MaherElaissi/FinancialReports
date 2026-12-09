@@ -31,6 +31,21 @@ class VideoResult:
     errors: list[str] = field(default_factory=list)          # formats that did not finish
 
 
+SHORT_MAX_SECONDS = 180  # YouTube Shorts are at most 3 minutes; explainers run 5-10
+
+
+def _video_kind(art) -> str | None:
+    """'SHORT' or 'LONG' (explainer / brief) from a finished video's length; None if unknown."""
+    dur = getattr(art, "duration_seconds", None)
+    if not dur:
+        return None
+    return "SHORT" if dur <= SHORT_MAX_SECONDS else "LONG"
+
+
+def _fits(fmt: str, kind: str | None) -> bool:
+    return kind is not None and (kind == "SHORT") == (fmt == "SHORT")
+
+
 async def _notebook(client, title: str, notebook_id: str | None, on_save, on_status):
     if notebook_id:
         nb = await client.notebooks.get_or_none(notebook_id)
@@ -39,6 +54,17 @@ async def _notebook(client, title: str, notebook_id: str | None, on_save, on_sta
             on_status(notebook_url=NOTEBOOK_URL.format(id=nb.id))
             return nb.id
         log.warning("Notebook %s no longer exists - creating a new one", notebook_id)
+    else:
+        # Not saved here (state reset, crash right after creating it): reuse the report's
+        # notebook if NotebookLM already has one with this exact title.
+        same = [nb for nb in await client.notebooks.list() if (nb.title or "").strip() == title.strip()]
+        if same:
+            nb = same[0]
+            url = NOTEBOOK_URL.format(id=nb.id)
+            log.info("Found existing notebook %s -> %s, reusing it", title, url)
+            on_save(notebook_id=nb.id)
+            on_status(notebook=title, notebook_url=url)
+            return nb.id
     nb = await client.notebooks.create(title)
     on_save(notebook_id=nb.id, tasks={})  # tasks of a lost notebook are gone too
     url = NOTEBOOK_URL.format(id=nb.id)
@@ -73,10 +99,61 @@ async def _add_sources(client, nb_id: str, pdfs: list[Path], urls: list[str], on
     await client.sources.wait_for_sources(nb_id, ids, timeout=900)
 
 
+async def _adopt_existing(client, nb_id: str, missing: list[str], tasks: dict[str, str],
+                          on_save) -> None:
+    """Give each missing format a video the notebook already has: a finished one of the right
+    length first, otherwise one still being generated. Updates `tasks` in place."""
+    try:
+        videos = await client.artifacts.list_video(nb_id)
+    except Exception as exc:  # noqa: BLE001 - can't look: generate as before
+        log.warning("Could not list the notebook's videos: %s", exc)
+        return
+    free = [v for v in videos if v.id not in tasks.values() and not v.is_failed]
+    done = [v for v in free if v.is_completed]
+    running = [v for v in free if not v.is_completed]
+    adopted = False
+    for fmt in missing:
+        match = next((v for v in done if _fits(fmt, _video_kind(v))), None) or \
+            (running[0] if running else None)
+        if not match:
+            continue
+        (done if match in done else running).remove(match)
+        tasks[fmt] = match.id
+        adopted = True
+        log.info("NotebookLM already has a %s video for this report (%s, %s): using it instead "
+                 "of generating another", fmt, match.title, match.status_str)
+    if adopted:
+        on_save(tasks=tasks)
+
+
+async def _match_lengths(client, nb_id: str, waiting: dict[str, str], finals, tasks, on_save
+                         ) -> dict[str, str]:
+    """Videos taken over while still generating had no known length: now that they are done,
+    swap them if the Short ended up under the explainer's name or the other way round."""
+    if len(waiting) < 2:
+        return waiting
+    try:
+        kinds = {v.id: _video_kind(v) for v in await client.artifacts.list_video(nb_id)}
+    except Exception:  # noqa: BLE001
+        return waiting
+    fmts = list(waiting)
+    ok = [not isinstance(f, BaseException) and f.is_complete for f in finals]
+    wrong = [i for i, fmt in enumerate(fmts)
+             if ok[i] and kinds.get(waiting[fmt]) and not _fits(fmt, kinds.get(waiting[fmt]))]
+    if len(wrong) == 2:
+        a, b = (fmts[i] for i in wrong)
+        log.info("Swapping %s and %s: their lengths show they were the other way round", a, b)
+        waiting[a], waiting[b] = waiting[b], waiting[a]
+        tasks[a], tasks[b] = waiting[a], waiting[b]
+        on_save(tasks=tasks)
+    return waiting
+
+
 async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, formats: list[str],
                     style: str, language: str, timeout: int, out_dir: Path,
                     profile: str | None, notebook_id: str | None, tasks: dict[str, str],
-                    want_facts: bool, on_status, on_save) -> VideoResult:
+                    want_facts: bool, on_status, on_save, on_started=lambda fmt: None
+                    ) -> VideoResult:
     from notebooklm import NotebookLMClient, VideoFormat, VideoStyle
 
     kwargs = {"profile": profile} if profile else {}
@@ -104,6 +181,12 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
                          status.status)
                 del tasks[fmt]
 
+        # Videos already in the notebook that this run doesn't know about (made by an earlier
+        # run whose task ID was lost, or by hand): use them instead of generating new ones.
+        if [f for f in todo if f not in tasks]:
+            await _adopt_existing(client, nb_id, [f for f in todo if f not in tasks], tasks,
+                                  on_save)
+
         if [f for f in todo if f not in tasks] or want_facts:
             await _add_sources(client, nb_id, pdfs, urls, on_status)
         if want_facts:
@@ -127,6 +210,7 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
                 continue
             tasks[fmt] = status.task_id
             on_save(tasks=tasks)  # saved before waiting, so a crash resumes this video
+            on_started(fmt)
             on_status(**{col: "generating"})
             log.info("Started %s video, task %s", fmt, status.task_id)
 
@@ -134,6 +218,7 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
         finals = await asyncio.gather(*(
             client.artifacts.wait_for_completion(nb_id, tid, timeout=timeout)
             for tid in waiting.values()), return_exceptions=True)
+        waiting = await _match_lengths(client, nb_id, waiting, finals, tasks, on_save)
         for (fmt, tid), final in zip(waiting.items(), finals):
             col = f"{fmt.lower()}_status"
             if isinstance(final, BaseException) or not final.is_complete:
@@ -192,14 +277,79 @@ def get_usage(vcfg, formats: list[str] | None = None) -> Usage:
 def generate_videos(title, pdfs, urls, prompt, vcfg, out_dir: Path, formats: list[str] | None = None,
                     notebook_id: str | None = None, tasks: dict[str, str] | None = None,
                     want_facts: bool = True, on_status=lambda **fields: None,
-                    on_save=lambda **ids: None) -> VideoResult:
+                    on_save=lambda **ids: None, on_started=lambda fmt: None) -> VideoResult:
     """Make the `formats` videos (default: video.formats) as out_dir/<format>.mp4.
 
     `on_status(**fields)` gets report_status columns as each step finishes.
     `on_save(notebook_id=..., tasks={format: task_id})` gets the IDs needed to resume.
+    `on_started(format)` is called when NotebookLM starts a new video (not for one reused).
     """
     return asyncio.run(_generate(
         title, [p for p in pdfs if p.exists()], urls, prompt, list(formats or vcfg.formats),
         vcfg.get("style", "AUTO_SELECT"),
         vcfg.get("language", "en"), int(vcfg.get("timeout_seconds", 3600)), out_dir,
-        vcfg.get("notebooklm_profile"), notebook_id, tasks or {}, want_facts, on_status, on_save))
+        vcfg.get("notebooklm_profile"), notebook_id, tasks or {}, want_facts, on_status, on_save,
+        on_started))
+
+
+def is_signed_out(exc: BaseException) -> bool:
+    """True when NotebookLM refused because the saved sign-in expired (not quota, not network)."""
+    from notebooklm.exceptions import AuthError
+
+    while exc is not None:
+        if isinstance(exc, AuthError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def login(vcfg, timeout: int | None = None) -> bool:
+    """Run `notebooklm login`: it opens a browser window, waits up to `timeout` seconds for the
+    Google sign-in and saves it. True if it says it saved one."""
+    import shutil
+    import subprocess
+    import sys
+
+    exe = Path(sys.executable).with_name("notebooklm.exe" if sys.platform == "win32" else "notebooklm")
+    cmd = [str(exe) if exe.exists() else (shutil.which("notebooklm") or "notebooklm")]
+    if vcfg.get("notebooklm_profile"):
+        cmd += ["--profile", vcfg.get("notebooklm_profile")]
+    timeout = int(timeout or vcfg.get("login_timeout_seconds", 300))
+    cmd += ["login", "--browser-timeout", str(timeout)]
+    log.warning("NotebookLM is signed out: running `%s`. Sign in to the Google account in the "
+                "browser window that opens (%d min).", " ".join(cmd[1:]), timeout // 60)
+    try:
+        done = subprocess.run(cmd, timeout=timeout + 60, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.error("notebooklm login did not finish: %s", exc)
+        return False
+    out = " ".join((done.stdout + " " + done.stderr).split())
+    if done.returncode != 0:
+        log.error("notebooklm login failed (exit %s): %s", done.returncode, out[-400:])
+        return False
+    log.info("notebooklm login finished: %s", out[-200:])
+    return True
+
+
+def ensure_signed_in(vcfg, allow_login: bool = True) -> str | None:
+    """None if NotebookLM accepts the saved sign-in (after `notebooklm login` if it had
+    expired and allow_login); otherwise why not. Other errors (network, usage meter) are not
+    sign-in problems: they return None and the caller carries on as before."""
+    try:
+        get_usage(vcfg)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        if not is_signed_out(exc):
+            return None
+    if not allow_login or not vcfg.get("login_when_signed_out", True):
+        return "NotebookLM is signed out: run notebooklm login"
+    if login(vcfg):
+        try:
+            get_usage(vcfg)
+            log.info("NotebookLM sign-in restored")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            if not is_signed_out(exc):
+                return None
+    return "NotebookLM is signed out and nobody signed in: run notebooklm login"

@@ -369,7 +369,8 @@ function serverAction(btnId, msgId, url, busyText, onOk) {{
   }});
 }}
 serverAction("check-btn", "check-msg", "/api/check",
-  "Checking NotebookLM, Gemini and YouTube… (about 10 s)", () => location.reload());
+  "Checking NotebookLM, Gemini and YouTube… (about 10 s; if NotebookLM is signed out, "
+  + "a Google sign-in window opens: sign in there)", () => location.reload());
 serverAction("run-btn", "run-msg", "/api/run", "Starting the job…", msg => {{
   msg.textContent = "Job started. It shows under Job runs in a few seconds; log: data/logs/<date>_Manual.log";
   setTimeout(() => location.reload(), 8000);

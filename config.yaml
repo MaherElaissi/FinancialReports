@@ -48,6 +48,9 @@ video:
   max_usage_percent: 30        # only start a report's videos while NotebookLM's five-hour usage
                                # (`notebooklm usage`) is below this; explainer + short cost ~70%
   notebooklm_profile: null     # notebooklm-py profile name (use a dedicated Google account)
+  login_when_signed_out: true  # NotebookLM sign-in expired: run `notebooklm login` (opens a browser
+                               # window to sign in; if nobody does, the reports wait, no attempts used)
+  login_timeout_seconds: 300   # how long that window waits for the sign-in
 
 llm:
   model: gemini-3.8-flash      # any Gemini model id (list: client.models.list()); used for titles/descriptions + web search

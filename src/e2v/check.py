@@ -18,9 +18,12 @@ log = logging.getLogger(__name__)
 
 
 def check_notebooklm(cfg) -> str:
-    """Signed in, and the usage meter answers (the same call every run makes first)."""
-    from .videogen_notebooklm import get_usage
+    """Signed in (runs `notebooklm login` if the sign-in expired), and the usage meter answers."""
+    from .videogen_notebooklm import ensure_signed_in, get_usage
 
+    reason = ensure_signed_in(cfg.video)
+    if reason:
+        raise RuntimeError(reason)
     u = get_usage(cfg.video)
     room = "enough for a report" if u.used_percent < float(cfg.video.get("max_usage_percent", 30)) \
         else "a report waits for the reset"

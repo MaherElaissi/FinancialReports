@@ -188,7 +188,7 @@ def test_process_report_resumes(tmp_path, monkeypatch):
     calls = {}
 
     def fake_generate(title, pdfs, urls, prompt, vcfg, out_dir, formats, notebook_id, tasks,
-                      want_facts, on_status, on_save):
+                      want_facts, on_status, on_save, on_started):
         calls.update(formats=formats, notebook_id=notebook_id, tasks=tasks)
         (out_dir / "short.mp4").write_bytes(b"x")
         return vg.VideoResult(notebook_id=notebook_id)
@@ -226,7 +226,11 @@ def test_notebooklm_limits(tmp_path, monkeypatch):
         used_percent=usage["used"], weekly_used_percent=5, resets_at=dt.datetime(2026, 12, 4, 15, 0),
         video_cost_percent=73, sufficient=True))
     done = []
-    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
+
+    def fake_process(row, cfg, state, status, dry_run, allow_generate, day):
+        done.append(row["key"])
+        state.upsert(row["key"], generation_day=str(day))  # NotebookLM started its videos
+    monkeypatch.setattr(pipeline, "process_report", fake_process)
     assert pipeline.cmd_run(cfg, _args()) == 0
     assert done == ["RY|2026-12-03", "TD|2026-12-03"]  # daily limit reached
     assert "max_companies_per_day" in status.get("BMO|2026-12-02")["last_error"]
@@ -462,3 +466,37 @@ def test_only_one_run_at_a_time(tmp_path, monkeypatch):
     held.close()  # that run ended: the next one works
     assert pipeline.cmd_run(cfg, _args(label="Every5h")) == 0
     assert pipeline.State(tmp_path / "state.db").jobs(1)[0]["result"] != "skipped"
+
+
+def test_ir_source_user_agent_and_render(tmp_path, monkeypatch):
+    """ir_sources.yaml user_agent / render reach the page fetch and the PDF downloads."""
+    from e2v import collector
+
+    cfg = _cfg(tmp_path)
+    src = tmp_path / "ir_sources.yaml"
+    src.write_text("BMO:\n  name: Bank of Montreal\n  ir_url: https://bmo.example/ir\n"
+                   "  user_agent: Mozilla/5.0\n  render: true\n", encoding="utf-8")
+    cfg["documents"] = {**cfg["documents"], "ir_sources_file": str(src)}
+    seen = {}
+    page = ('<a href="/q/2026-q4/Q426-EarningsRelease-en.pdf">Q4 2026 release</a>'
+            '<a href="/q/2026-q4/Q4_26_Invite.pdf">Q4 2026 call invitation</a>')
+
+    def fake_html(url, fallback, ua, render):
+        seen.update(page_ua=ua, render=render)
+        return page
+
+    def fake_download(url, dest, max_mb, ua):
+        seen.setdefault("downloads", []).append((url.rsplit("/", 1)[1], ua))
+        p = dest / url.rsplit("/", 1)[1]
+        p.write_bytes(b"%PDF-")
+        return p
+    monkeypatch.setattr(collector, "_get_html", fake_html)
+    monkeypatch.setattr(collector, "download_pdf", fake_download)
+    from e2v import pipeline
+
+    event = pipeline.event_from_row({"key": "BMO|2026-12-02", "symbol": "BMO.TO",
+                                     "company": "Bank of Montreal", "earnings_date": "2026-12-02",
+                                     "period": "Q4 2026"})
+    pdfs, url, _ = collector.collect_documents(event, cfg, tmp_path)
+    assert seen["page_ua"] == "Mozilla/5.0" and seen["render"] is True
+    assert seen["downloads"] == [("Q426-EarningsRelease-en.pdf", "Mozilla/5.0")]  # no invitation

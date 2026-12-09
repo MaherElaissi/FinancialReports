@@ -147,6 +147,27 @@ def new_videos(cfg, row: dict, state: State) -> list[str]:
     return [f for f in missing_videos(cfg, row, state) if f not in tasks]
 
 
+def needs_notebooklm(cfg, row: dict, state: State) -> bool:
+    """The row's next step talks to NotebookLM (start videos, or wait for / download them)."""
+    return bool(new_videos(cfg, row, state)) or (row.get("stage") or PENDING) == NOTEBOOK
+
+
+def signed_out_blocker(cfg, job: "Job | None" = None) -> str | None:
+    """Check the NotebookLM sign-in once per run; run `notebooklm login` if it expired.
+    Returns why NotebookLM can't be used now, or None. Notifies when it stays signed out."""
+    from .videogen_notebooklm import ensure_signed_in  # lazy: heavy import
+
+    reason = ensure_signed_in(cfg.video)
+    if reason:
+        log.error(reason)
+        if job:
+            job.note("*", reason)
+        notify.notify(cfg.notify.get("method", "none"), "NotebookLM is signed out",
+                      "The job can't make videos until you sign in again: run notebooklm login "
+                      "(or python -m e2v.pipeline check). Reports wait without using attempts.")
+    return reason
+
+
 def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
     """Why a report may not start new videos now, or None when it may.
 
@@ -281,7 +302,7 @@ def _docs_without_collecting(event: EarningsEvent, cfg, run_dir: Path) -> dict:
 
 
 def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-                   allow_generate: bool = True) -> str | None:
+                   allow_generate: bool = True, day: dt.date | None = None) -> str | None:
     """Take one report from wherever it stopped to uploaded. Returns a summary, or None if
     there was nothing left to do."""
     key, event = row["key"], event_from_row(row)
@@ -323,7 +344,10 @@ def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: 
             docs["news"], prompt, vcfg, run_dir, formats=missing, notebook_id=notebook_id,
             tasks=saved["tasks"], want_facts=not facts.exists(),
             on_status=lambda **fields: status.update(key, **fields),
-            on_save=lambda **ids: state.upsert(key, **ids))
+            on_save=lambda **ids: state.upsert(key, **ids),
+            # Counts toward max_companies_per_day only once NotebookLM starts a video for it:
+            # a report that fails earlier (no PDFs) or reuses existing videos doesn't use a slot.
+            on_started=lambda fmt: state.upsert(key, generation_day=str(day or _today(cfg))))
         notebook_id, errors = result.notebook_id, result.errors
         if result.facts:
             facts.write_text(result.facts, encoding="utf-8")
@@ -380,13 +404,13 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
 # ---------------------------------------------------------------- commands
 
 def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-             allow_generate: bool = True) -> tuple[bool, str]:
+             allow_generate: bool = True, day: dt.date | None = None) -> tuple[bool, str]:
     """Process one row, recording failures in the CSV. Returns (success, what happened)."""
     key, method = row["key"], cfg.notify.get("method", "none")
     name = row.get("company") or key
     log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
     try:
-        summary = process_report(row, cfg, state, status, dry_run, allow_generate)
+        summary = process_report(row, cfg, state, status, dry_run, allow_generate, day)
         if summary:
             status.update(key, attempts=0)
             notify.notify(method, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
@@ -538,6 +562,8 @@ def _run(cfg, args, job: Job) -> int:
         if not row:
             job.note("*", f"{args.ticker or 'first'}: not in the status file or on the calendar")
             return 1
+        if needs_notebooklm(cfg, row, state) and signed_out_blocker(cfg, job):
+            return 1
         ok, outcome = _attempt(row, cfg, state, status, args.dry_run)
         job.note(row["key"], outcome)
         return 0 if ok else 1
@@ -550,7 +576,16 @@ def _run(cfg, args, job: Job) -> int:
         return 0
     budget = int(cfg.selection.get("max_companies_per_run", 2))
     failures, blocked = 0, None
+    signed_out = None  # checked once, before the first report that needs NotebookLM
     for row in rows:
+        if needs_notebooklm(cfg, row, state):
+            if signed_out is None:
+                signed_out = signed_out_blocker(cfg, job) or ""
+            if signed_out:
+                log.info("Leaving %s for a later run: %s", row["key"], signed_out)
+                status.update(row["key"], last_error=f"waiting: {signed_out}")
+                job.note(row["key"], f"waiting: {signed_out}")
+                continue
         # Uploading finished videos, or waiting for videos already generating, is free.
         # Starting videos uses the NotebookLM quota: check the limits first.
         if new_videos(cfg, row, state):
@@ -566,13 +601,12 @@ def _run(cfg, args, job: Job) -> int:
                 job.note(row["key"], f"waiting: {reason}")
                 continue
             budget -= 1
-            state.upsert(row["key"], generation_day=str(day))
-        ok, outcome = _attempt(row, cfg, state, status, args.dry_run)
+        ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day)
         job.note(row["key"], outcome)
         failures += not ok
     if not args.dry_run and not args.date:
         schedule_after_reset(cfg, day, now, state, status, job)
-    return 1 if failures else 0
+    return 1 if failures or signed_out else 0
 
 
 def schedule_after_reset(cfg, day: dt.date, now, state: State, status: ReportStatus,

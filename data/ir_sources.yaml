@@ -11,12 +11,14 @@ TD:
   verified: false
 BMO:
   name: Bank of Montreal
-  ir_url: https://investor.bmo.com/english/financial-information/quarterly-financials/default.aspx
-  verified: false
+  ir_url: https://www.bmo.com/main/about-bmo/banking/investor-relations/financial-information
+  user_agent: Mozilla/5.0   # bmo.com stalls requests that claim to be Chrome
+  render: true              # the quarterly documents only appear after JavaScript runs
+  verified: true
 BNS:
   name: Bank of Nova Scotia
-  ir_url: https://www.scotiabank.com/ca/en/about/investors-shareholders/financial-results.html
-  verified: false
+  ir_url: https://www.scotiabank.com/ca/en/about/investors-shareholders/financial-result.html
+  verified: true
 CM:
   name: CIBC
   ir_url: https://www.cibc.com/en/about-cibc/investor-relations/quarterly-results.html
