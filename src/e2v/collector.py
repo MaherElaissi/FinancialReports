@@ -24,7 +24,7 @@ GOOD = {
     "supplementary": 2, "supp": 1, "investor-presentation": 3, "presentation": 2,
 }
 BAD = ("annual-information", "aif", "proxy", "circular", "sustainab", "esg", "climate",
-       "fact-sheet", "prospectus", "notice", "dividend", "glossary",
+       "fact-sheet", "factsheet", "prospectus", "notice", "dividend", "glossary",
        "transcript", "invite", "invitation", "french", "_fr", "-fr.", "/fr/")
 QUARTER_WORDS = {"Q1": ("q1", "first"), "Q2": ("q2", "second"), "Q3": ("q3", "third"),
                  "Q4": ("q4", "fourth")}

@@ -188,7 +188,7 @@ def test_process_report_resumes(tmp_path, monkeypatch):
     calls = {}
 
     def fake_generate(title, pdfs, urls, prompt, vcfg, out_dir, formats, notebook_id, tasks,
-                      want_facts, on_status, on_save):
+                      want_facts, on_status, on_save, on_started):
         calls.update(formats=formats, notebook_id=notebook_id, tasks=tasks)
         (out_dir / "short.mp4").write_bytes(b"x")
         return vg.VideoResult(notebook_id=notebook_id)
@@ -226,7 +226,11 @@ def test_notebooklm_limits(tmp_path, monkeypatch):
         used_percent=usage["used"], weekly_used_percent=5, resets_at=dt.datetime(2026, 12, 4, 15, 0),
         video_cost_percent=73, sufficient=True))
     done = []
-    monkeypatch.setattr(pipeline, "process_report", lambda row, *a, **k: done.append(row["key"]))
+
+    def fake_process(row, cfg, state, status, dry_run, allow_generate, day):
+        done.append(row["key"])
+        state.upsert(row["key"], generation_day=str(day))  # NotebookLM started its videos
+    monkeypatch.setattr(pipeline, "process_report", fake_process)
     assert pipeline.cmd_run(cfg, _args()) == 0
     assert done == ["RY|2026-12-03", "TD|2026-12-03"]  # daily limit reached
     assert "max_companies_per_day" in status.get("BMO|2026-12-02")["last_error"]

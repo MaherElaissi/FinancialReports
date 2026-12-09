@@ -302,7 +302,7 @@ def _docs_without_collecting(event: EarningsEvent, cfg, run_dir: Path) -> dict:
 
 
 def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-                   allow_generate: bool = True) -> str | None:
+                   allow_generate: bool = True, day: dt.date | None = None) -> str | None:
     """Take one report from wherever it stopped to uploaded. Returns a summary, or None if
     there was nothing left to do."""
     key, event = row["key"], event_from_row(row)
@@ -344,7 +344,10 @@ def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: 
             docs["news"], prompt, vcfg, run_dir, formats=missing, notebook_id=notebook_id,
             tasks=saved["tasks"], want_facts=not facts.exists(),
             on_status=lambda **fields: status.update(key, **fields),
-            on_save=lambda **ids: state.upsert(key, **ids))
+            on_save=lambda **ids: state.upsert(key, **ids),
+            # Counts toward max_companies_per_day only once NotebookLM starts a video for it:
+            # a report that fails earlier (no PDFs) or reuses existing videos doesn't use a slot.
+            on_started=lambda fmt: state.upsert(key, generation_day=str(day or _today(cfg))))
         notebook_id, errors = result.notebook_id, result.errors
         if result.facts:
             facts.write_text(result.facts, encoding="utf-8")
@@ -401,13 +404,13 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
 # ---------------------------------------------------------------- commands
 
 def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-             allow_generate: bool = True) -> tuple[bool, str]:
+             allow_generate: bool = True, day: dt.date | None = None) -> tuple[bool, str]:
     """Process one row, recording failures in the CSV. Returns (success, what happened)."""
     key, method = row["key"], cfg.notify.get("method", "none")
     name = row.get("company") or key
     log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
     try:
-        summary = process_report(row, cfg, state, status, dry_run, allow_generate)
+        summary = process_report(row, cfg, state, status, dry_run, allow_generate, day)
         if summary:
             status.update(key, attempts=0)
             notify.notify(method, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
@@ -598,8 +601,7 @@ def _run(cfg, args, job: Job) -> int:
                 job.note(row["key"], f"waiting: {reason}")
                 continue
             budget -= 1
-            state.upsert(row["key"], generation_day=str(day))
-        ok, outcome = _attempt(row, cfg, state, status, args.dry_run)
+        ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day)
         job.note(row["key"], outcome)
         failures += not ok
     if not args.dry_run and not args.date:
