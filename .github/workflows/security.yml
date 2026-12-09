@@ -1,0 +1,53 @@
+# Security checks on every push and pull request to main:
+#   secrets       gitleaks: API keys, tokens, passwords in any commit of the history
+#   dependencies  pip-audit: known vulnerabilities (CVEs) in requirements.txt
+#   code          bandit: risky Python patterns (shell injection, unsafe YAML, no timeouts, ...)
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"   # every Monday: newly published CVEs in unchanged dependencies
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0             # the whole history, not just the last commit
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - run: pip-audit --requirement requirements.txt --strict --desc
+
+  code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install bandit
+      # Medium and high severity, medium and high confidence: real problems, not noise.
+      - run: bandit --recursive src --severity-level medium --confidence-level medium

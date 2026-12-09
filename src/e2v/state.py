@@ -25,6 +25,9 @@ class State:
             self.db.execute("ALTER TABLE runs ADD COLUMN tasks TEXT DEFAULT '{}'")
         if "generation_day" not in cols:  # day the report last started NotebookLM videos
             self.db.execute("ALTER TABLE runs ADD COLUMN generation_day TEXT")
+        # Columns upsert() may set: names in SQL can't be passed as parameters, so only
+        # the table's own column names are ever put into the statement.
+        self._columns = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")} - {"key"}
         self.db.execute("""CREATE TABLE IF NOT EXISTS job_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT, started_at TEXT,
             finished_at TEXT, result TEXT, notes TEXT DEFAULT '[]')""")
@@ -88,9 +91,14 @@ class State:
         for name in ("uploads", "tasks"):
             if name in fields:
                 fields[name] = json.dumps(fields[name])
+        unknown = set(fields) - self._columns
+        if unknown:
+            raise ValueError(f"Not a column of the runs table: {', '.join(sorted(unknown))}")
         self.db.execute("INSERT OR IGNORE INTO runs(key) VALUES (?)", (key,))
         sets = ", ".join(f"{k}=?" for k in fields) + ", updated_at=CURRENT_TIMESTAMP"
-        self.db.execute(f"UPDATE runs SET {sets} WHERE key=?", (*fields.values(), key))
+        # Column names checked above; every value is a bound parameter.
+        self.db.execute(f"UPDATE runs SET {sets} WHERE key=?",  # nosec B608
+                        (*fields.values(), key))
         self.db.commit()
 
 

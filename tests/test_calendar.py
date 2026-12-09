@@ -500,3 +500,14 @@ def test_ir_source_user_agent_and_render(tmp_path, monkeypatch):
     pdfs, url, _ = collector.collect_documents(event, cfg, tmp_path)
     assert seen["page_ua"] == "Mozilla/5.0" and seen["render"] is True
     assert seen["downloads"] == [("Q426-EarningsRelease-en.pdf", "Mozilla/5.0")]  # no invitation
+
+
+def test_state_upsert_only_sets_known_columns(tmp_path):
+    import pytest
+    from e2v.state import State
+
+    state = State(tmp_path / "state.db")
+    state.upsert("RY|2026-12-03", notebook_id="nb1", generation_day="2026-12-03")
+    assert state.get("RY|2026-12-03")["notebook_id"] == "nb1"
+    with pytest.raises(ValueError):
+        state.upsert("RY|2026-12-03", **{"notebook_id=1; DROP TABLE runs; --": "x"})
