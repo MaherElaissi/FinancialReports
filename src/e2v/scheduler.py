@@ -66,7 +66,7 @@ def schedule_retry(at: dt.datetime) -> bool:
         f"-Argument '-NoProfile -ExecutionPolicy Bypass -File \"{script}\" -Session Retry'\n"
         f"$t = New-ScheduledTaskTrigger -Once -At ([datetime]'{at:%Y-%m-%dT%H:%M:%S}')\n"
         "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries "
-        "-DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3)\n"
+        "-DontStopIfGoingOnBatteries -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Hours 3)\n"
         f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $a -Trigger $t -Settings $s "
         "-Description 'Runs FinancialReports when NotebookLM usage resets (set by the job)' "
         "-Force | Out-Null"
