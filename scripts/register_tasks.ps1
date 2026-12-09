@@ -16,8 +16,10 @@ $start   = (Get-Date).Date.AddHours((Get-Date).Hour + 1)
 $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 5)
 # Windows skips tasks on battery by default: an unplugged laptop would silently miss runs.
 # StartWhenAvailable: a run missed while the PC was off or asleep starts when it is back.
+# WakeToRun: wake the PC from sleep for each run (needs "Allow wake timers" in the power plan:
+#   powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1; powercfg /setactive SCHEME_CURRENT).
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+            -DontStopIfGoingOnBatteries -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Hours 3)
 Register-ScheduledTask -TaskName "FinancialReports-Every5h" -Action $action -Trigger $trigger `
                        -Settings $settings -Force | Out-Null
 Write-Host "Registered FinancialReports-Every5h: first run $start, then every 5 hours"

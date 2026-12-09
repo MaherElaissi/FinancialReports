@@ -167,7 +167,7 @@ If the button says *"The button needs the dashboard server"*, you are on the pla
 .\scripts\register_tasks.ps1    # FinancialReports-Every5h: every 5 hours, from the next full hour
 ```
 
-Every 5 hours matches NotebookLM's five-hour usage window. Each run continues every unfinished report; today's reports are only taken once released (`selection.release_times`, 07:30 / 17:30). Runs also happen on weekends: then they just finish uploads and retries. A run missed while the PC was off or asleep starts as soon as it's back, and runs also start on battery. Only one run works at a time (`data/run.lock`); a run that starts while another is going does nothing and shows as `skipped` on the dashboard.
+Every 5 hours matches NotebookLM's five-hour usage window. Each run continues every unfinished report; today's reports are only taken once released (`selection.release_times`, 07:30 / 17:30). Runs also happen on weekends: then they just finish uploads and retries. The tasks wake the PC from sleep for each run, as long as wake timers are allowed when plugged in (once, in PowerShell: `powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1; powercfg /setactive SCHEME_CURRENT`; use `/setdcvalueindex` too to wake on battery). A run missed while the PC was off starts as soon as it's back, and runs also start on battery. Only one run works at a time (`data/run.lock`); a run that starts while another is going does nothing and shows as `skipped` on the dashboard.
 
 The PC must be on and you must be signed in (a locked screen is fine). Logs are written to `data/logs/<date>_Every5h.log`.
 
