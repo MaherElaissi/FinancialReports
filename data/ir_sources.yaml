@@ -1,29 +1,30 @@
-# TSX ticker -> investor-relations page that lists the quarterly result PDFs.
-# Verify each URL once in a browser. Missing tickers are auto-discovered
-# (Gemini + Google Search) and appended here with verified: false.
-RY:
-  name: Royal Bank of Canada
-  ir_url: https://www.rbc.com/investor-relations/financial-information.html
-  verified: false
-TD:
-  name: TD Bank
-  ir_url: https://www.td.com/ca/en/about-td/for-investors/investor-relations/financial-information/financial-reports/quarterly-results
-  verified: false
 BMO:
-  name: Bank of Montreal
   ir_url: https://www.bmo.com/main/about-bmo/banking/investor-relations/financial-information
-  user_agent: Mozilla/5.0   # bmo.com stalls requests that claim to be Chrome
-  render: true              # the quarterly documents only appear after JavaScript runs
+  name: Bank of Montreal
+  render: true
+  user_agent: Mozilla/5.0
   verified: true
 BNS:
-  name: Bank of Nova Scotia
   ir_url: https://www.scotiabank.com/ca/en/about/investors-shareholders/financial-result.html
+  name: Bank of Nova Scotia
   verified: true
 CM:
-  name: CIBC
   ir_url: https://www.cibc.com/en/about-cibc/investor-relations/quarterly-results.html
+  name: CIBC
+  verified: false
+DSG:
+  ir_url: https://www.descartes.com/who-we-are/investor-relations/financial-information
+  name: The Descartes Systems Group Inc.
   verified: false
 NA:
+  ir_url: https://www.nbc.ca/about-us/investors/quarterly-results.html
   name: National Bank of Canada
-  ir_url: https://www.nbc.ca/about-us/investors/financial-information/quarterly-results.html
+  verified: false
+RY:
+  ir_url: https://www.rbc.com/investor-relations/financial-information.html
+  name: Royal Bank of Canada
+  verified: false
+TD:
+  ir_url: https://www.td.com/ca/en/about-td/for-investors/investor-relations/financial-information/financial-reports/quarterly-results
+  name: TD Bank
   verified: false
