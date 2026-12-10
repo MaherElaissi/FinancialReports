@@ -75,9 +75,16 @@ class ReportStatus:
         return self._read().get(key, {})
 
     def update(self, key: str, **fields) -> None:
-        """Merge `fields` into the row for `key`. Never fails the pipeline (e.g. file open in Excel)."""
-        self._write(lambda rows: rows.setdefault(key, {"key": key}).update(
-            {k: "" if v is None else str(v) for k, v in fields.items()}, updated_at=_now()))
+        """Merge `fields` into the row for `key`. Never fails the pipeline (e.g. file open in Excel).
+        `updated_at` only moves when a value really changes, not on every calendar sync."""
+        new = {k: "" if v is None else str(v) for k, v in fields.items()}
+
+        def change(rows: dict[str, dict]) -> None:
+            row = rows.get(key)
+            if row is None or any(row.get(k, "") != v for k, v in new.items()):
+                rows.setdefault(key, {"key": key}).update(new, updated_at=_now())
+
+        self._write(change)
 
     def remove(self, key: str) -> None:
         self._write(lambda rows: rows.pop(key, None))

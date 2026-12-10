@@ -230,6 +230,8 @@ def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent
     for e in by_ticker.values():
         key, fields = make_key(e.ticker, e.date), row_fields(e)
         row = rows.get(key)
+        if row and row.get("stage") in FINISHED:
+            continue  # nothing left to do: don't refresh its market cap every run
         if row is None:
             others = [r for r in rows.values() if _same_report(r, e)]
             # Already made (or being made, or skipped) under its earlier date: not a new report.

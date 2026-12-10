@@ -140,6 +140,22 @@ def test_moved_report_is_not_made_twice(tmp_path, monkeypatch):
     assert sync(10, fiscal="Q1") == ["UNC|2026-12-07", "UNC|2026-12-10"]
 
 
+def test_updated_at_only_moves_when_the_report_changes(tmp_path, monkeypatch):
+    from e2v import pipeline, report_status
+
+    day = dt.date(2026, 12, 4)
+    monkeypatch.setattr(report_status, "_now", lambda: "t1")
+    cfg, status = _synced(tmp_path, monkeypatch, day)
+    ry, td = "RY|2026-12-03", "TD|2026-12-03"
+    status.update(ry, stage="done", market_cap="1B")  # the calendar now shows another value
+    monkeypatch.setattr(report_status, "_now", lambda: "t2")
+    pipeline.sync_calendar(cfg, day, status)
+    assert status.get(ry)["updated_at"] == "t1" and status.get(ry)["market_cap"] == "1B"
+    assert status.get(td)["updated_at"] == "t1"  # same values again
+    status.update(td, stage="documents")
+    assert status.get(td)["updated_at"] == "t2"
+
+
 def test_session_filter_only_applies_to_today(tmp_path, monkeypatch):
     from e2v import pipeline
 
