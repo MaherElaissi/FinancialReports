@@ -32,7 +32,8 @@ import traceback
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import collector, dashboard, llm, metadata, notify, scheduler, video_tools, youtube
+from . import (collector, dashboard, llm, metadata, notify, scheduler, thumbnail, video_tools,
+               youtube)
 from .calendar_te import EarningsEvent, fetch_calendar, parse_money
 from .calendar_yahoo import fetch_yahoo
 from .config import load_config
@@ -374,7 +375,9 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
     plan = [(KINDS[f], video_tools.ensure_vertical(p) if f == "SHORT" else p)
             for f, p in videos.items()]
     svc = None
-    if not dry_run and any(kind not in uploads for kind, _ in plan):
+    thumbs = state.get(key)["thumbnails"] if thumbnails_on(cfg) else None
+    if not dry_run and any(kind not in uploads or (thumbs is not None and kind not in thumbs)
+                           for kind, _ in plan):
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
                                   cfg.path(cfg.youtube.token_file))
         youtube.check_channel(svc, cfg.youtube)
@@ -398,7 +401,45 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
                else f"https://youtu.be/{uploads[kind]}")
         status.update(key, **{f"youtube_{kind}": url})
         lines.append(f"{kind}: {meta['title']}\n{url}")
+        if thumbs is not None and kind not in thumbs:
+            try:
+                set_thumbnail(cfg, svc, state, key, event, kind, uploads[kind],
+                              f"{quarter} {year}" if quarter else str(year))
+            except ThumbnailLimit as exc:
+                log.warning("%s: thumbnails are left for a later run", exc)
+                thumbs = None
     return lines
+
+
+def thumbnails_on(cfg) -> bool:
+    return bool((cfg.youtube.get("thumbnail") or {}).get("enabled", False))
+
+
+class ThumbnailLimit(RuntimeError):
+    """YouTube refuses more thumbnails for now (uploadRateLimitExceeded, a rolling limit of
+    about 10 a day). Every later thumbnail would fail too, so stop trying until a later run."""
+
+
+def set_thumbnail(cfg, svc, state: State, key: str, event, kind: str, video_id: str,
+                  period: str) -> bool:
+    """Make the video's thumbnail and set it on YouTube (svc None: only make the file).
+    A failure is logged, not raised: the video is already up, and every later run tries again
+    (catch_up_thumbnails). Raises ThumbnailLimit when YouTube's upload limit is reached."""
+    try:
+        path = thumbnail.make(kind, _run_dir(cfg, event), event.name, event.ticker, period, cfg)
+        if svc is None:
+            log.info("[dry-run] %s thumbnail: %s", kind, path)
+            return True
+        youtube.set_thumbnail(svc, video_id, path)
+    except Exception as exc:
+        if "uploadRateLimitExceeded" in str(exc):
+            raise ThumbnailLimit(f"YouTube thumbnail upload limit reached at {key} {kind}") from exc
+        log.warning("Thumbnail for %s %s failed: %s", key, kind, exc)
+        return False
+    thumbs = state.get(key)["thumbnails"]
+    thumbs[kind] = path.name
+    state.upsert(key, thumbnails=thumbs)
+    return True
 
 
 # ---------------------------------------------------------------- commands
@@ -573,6 +614,8 @@ def _run(cfg, args, job: Job) -> int:
     rows = queue(cfg, day, args.session, status, now)
     if not rows:
         log.info("Nothing to process for %s (session=%s)", day, args.session)
+        if not args.dry_run:
+            _catch_up(cfg, state, status, job)
         return 0
     budget = int(cfg.selection.get("max_companies_per_run", 2))
     failures, blocked = 0, None
@@ -604,9 +647,19 @@ def _run(cfg, args, job: Job) -> int:
         ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day)
         job.note(row["key"], outcome)
         failures += not ok
+    if not args.dry_run:
+        _catch_up(cfg, state, status, job)
     if not args.dry_run and not args.date:
         schedule_after_reset(cfg, day, now, state, status, job)
     return 1 if failures or signed_out else 0
+
+
+def _catch_up(cfg, state: State, status: ReportStatus, job: Job) -> None:
+    """Thumbnails never fail a run: the videos are up, and the next run tries again."""
+    try:
+        catch_up_thumbnails(cfg, state, status, job)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Thumbnail catch-up failed: %s", exc)
 
 
 def schedule_after_reset(cfg, day: dt.date, now, state: State, status: ReportStatus,
@@ -663,6 +716,83 @@ def _upload(cfg, args, job: Job) -> int:
 
 
 cmd_upload = _recorded("upload", _upload)
+
+
+def missing_thumbnails(rows: list[dict], state: State, force: bool = False) -> list[tuple]:
+    """(row, kind, video_id) of uploaded videos without a thumbnail, explainers first: they
+    matter most and YouTube only takes about 10 thumbnails a day."""
+    todo = []
+    for row in rows:
+        done = {} if force else state.get(row["key"])["thumbnails"]
+        for kind, video_id in known_uploads(row, state).items():
+            if kind not in done:
+                todo.append((row, kind, video_id))
+    order = list(KINDS.values())
+    return sorted(todo, key=lambda t: order.index(t[1]) if t[1] in order else len(order))
+
+
+def catch_up_thumbnails(cfg, state: State, status: ReportStatus, job: Job, svc=None,
+                        rows: list[dict] | None = None, force: bool = False,
+                        dry_run: bool = False, show: bool = False) -> int:
+    """Set the thumbnails that earlier runs could not (e.g. YouTube's upload limit).
+    Returns the number that failed."""
+    if not thumbnails_on(cfg) and rows is None:
+        return 0
+    todo = missing_thumbnails(rows if rows is not None else status.rows(), state, force)
+    if not todo:
+        return 0
+    if svc is None and not dry_run:
+        svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
+                                  cfg.path(cfg.youtube.token_file))
+        youtube.check_channel(svc, cfg.youtube)
+    if force:  # new headline numbers and backgrounds
+        for row in {r["key"]: r for r, _, _ in todo}.values():
+            run_dir = _run_dir(cfg, event_from_row(row))
+            for f in ["thumbnail.json", *(f"{k}_thumbnail_bg.png" for k in KINDS.values())]:
+                (run_dir / f).unlink(missing_ok=True)
+    failed = 0
+    for i, (row, kind, video_id) in enumerate(todo):
+        key, event = row["key"], event_from_row(row)
+        path = _run_dir(cfg, event) / f"{kind}_thumbnail.jpg"
+        try:
+            ok = set_thumbnail(cfg, svc, state, key, event, kind, video_id,
+                               row.get("period") or str(event.date.year))
+        except ThumbnailLimit as exc:
+            left = len(todo) - i
+            log.warning("%s: %d thumbnail(s) left for a later run", exc, left)
+            job.note("*", f"waiting: YouTube thumbnail limit, {left} thumbnail(s) left")
+            if show:
+                print(f"WAIT {left} thumbnail(s): YouTube's upload limit (about 10 a day) is "
+                      f"reached. Every run tries again.")
+            return failed + left
+        failed += not ok
+        job.note(key, (f"{kind} thumbnail {'made' if svc is None else 'set'}" if ok
+                       else f"error: {kind} thumbnail failed"))
+        if show:
+            print(f"{'OK  ' if ok else 'FAIL'} {key:18} {kind:9} {path}")
+    return failed
+
+
+def _thumbnails(cfg, args, job: Job) -> int:
+    """Make thumbnails for reports already on YouTube and set them on their videos."""
+    state, status = State(cfg.path(cfg.storage.state_db)), _status(cfg)
+    rows = [r for r in status.rows() if known_uploads(r, state)]
+    if args.ticker:
+        rows = [r for r in rows if r["key"].split("|")[0] == ticker_of(args.ticker)]
+    if args.date:
+        rows = [r for r in rows if r.get("earnings_date") == args.date]
+    if not rows:
+        log.error("No report on YouTube matches")
+        return 1
+    if not missing_thumbnails(rows, state, args.force):
+        print("Every video already has its thumbnail (--force to remake them)")
+        return 0
+    failed = catch_up_thumbnails(cfg, state, status, job, rows=rows, force=args.force,
+                                 dry_run=args.dry_run, show=True)
+    return 1 if failed else 0
+
+
+cmd_thumbnails = _recorded("thumbnails", _thumbnails)
 
 
 def cmd_sync(cfg, args) -> int:
@@ -723,6 +853,13 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--ticker", required=True)
     up.add_argument("--date", required=True, help="report date YYYY-MM-DD (the run folder's date)")
     up.add_argument("--dry-run", action="store_true", help="only write the metadata files")
+    th = sub.add_parser("thumbnails", help="make thumbnails for videos already on YouTube and "
+                                           "set them (once per video)")
+    th.add_argument("--ticker", help="only this ticker")
+    th.add_argument("--date", help="only reports on this date YYYY-MM-DD")
+    th.add_argument("--force", action="store_true",
+                    help="remake them (new headline number + background) and set them again")
+    th.add_argument("--dry-run", action="store_true", help="only make the image files")
     sub.add_parser("auth-youtube")
     ck = sub.add_parser("check", help="test the connection to NotebookLM, Gemini and YouTube")
     ck.add_argument("only", nargs="*", type=str.lower, metavar="notebooklm|gemini|youtube",
@@ -774,6 +911,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "upload":
         return cmd_upload(cfg, args)
+    if args.cmd == "thumbnails":
+        return cmd_thumbnails(cfg, args)
     return cmd_run(cfg, args)
 
 

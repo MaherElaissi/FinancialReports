@@ -11,7 +11,8 @@ llm.py           Gemini + Google Search grounding: news links, IR discovery, JSO
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
 video_tools.py   ffmpeg: make the Short vertical if needed
 metadata.py      YouTube title / description / tags from youtube.*_template in config.yaml (+ sources, disclaimer, #Shorts)
-youtube.py       resumable upload, AI-content flag, optional playlist
+youtube.py       resumable upload, AI-content flag, optional playlist, custom thumbnail
+thumbnail.py     thumbnail: company + ticker + headline number (Gemini picks it, Pillow draws it)
 notify.py        ntfy / Telegram / email
 state.py         SQLite copy of notebook / video task / YouTube IDs, so nothing is created or uploaded twice
 report_status.py data/report_status.csv: the job queue, one row per report with its stage
@@ -138,13 +139,28 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 - Close the CSV in Excel while a run is going, or its updates can't be saved. The IDs that prevent duplicate notebooks / uploads are also kept in `data/state.db`.
 - `python -m e2v.pipeline sync` only updates the CSV and prints what the next run would do.
 
+### Thumbnails
+
+After each upload the job sets a custom thumbnail on the video: the company name, the TSX ticker, the period and the report's headline number (for example `$4.13 ADJUSTED EPS +7.3% YoY`). `llm.model` picks that number from `facts.md`. `youtube.thumbnail.image_model` paints a background without any text, and Pillow draws the text, so names and figures are always spelled exactly right. The explainer gets a 1280x720 thumbnail and the Short a 720x1280 one. The files are saved in the run folder (`thumbnail.json`, `*_thumbnail_bg.png`, `*_thumbnail.jpg`).
+
+```powershell
+python -m e2v.pipeline thumbnails --dry-run          # only make the images, check data/runs/*/*_thumbnail.jpg
+python -m e2v.pipeline thumbnails                    # set them on videos already on YouTube (once each)
+python -m e2v.pipeline thumbnails --ticker RY --force  # new headline + background, set again
+```
+
+Custom thumbnails need a verified channel. YouTube also accepts only about 10 thumbnails in 24 hours (`uploadRateLimitExceeded`). When it refuses one, the job stops trying, and every later run sets the missing ones again, explainers first. Videos whose thumbnail was set are skipped.
+
 ### Dashboard
 
 ```powershell
 python -m e2v.pipeline dashboard
+.\scripts\dashboard.ps1 -CreateShortcut   # once: desktop shortcut "Financial Reports Dashboard"
 ```
 
-Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
+Double-clicking the desktop shortcut starts the dashboard in a minimized window and opens it in the browser. If the dashboard is already running, the shortcut only opens the page. Close that window to stop the dashboard.
+
+`python -m e2v.pipeline dashboard` starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
 
 **Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
 
