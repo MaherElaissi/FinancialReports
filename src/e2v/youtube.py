@@ -99,3 +99,12 @@ def upload_video(service, path: Path, meta: dict, ycfg) -> str:
             "playlistId": ycfg["playlist_id"],
             "resourceId": {"kind": "youtube#video", "videoId": video_id}}}).execute()
     return video_id
+
+
+def set_thumbnail(service, video_id: str, path: Path) -> None:
+    """Replace the video's thumbnail (the channel must be verified to use custom thumbnails)."""
+    from googleapiclient.http import MediaFileUpload
+
+    service.thumbnails().set(videoId=video_id,
+                             media_body=MediaFileUpload(str(path), mimetype="image/jpeg")).execute()
+    log.info("Thumbnail set on %s from %s", video_id, path.name)
