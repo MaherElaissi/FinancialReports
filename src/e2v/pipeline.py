@@ -202,11 +202,27 @@ def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
     return None
 
 
+def _work_started(row: dict, state: State) -> bool:
+    """A notebook, video or upload exists for this row (the CSV or the state db may be behind)."""
+    saved = state.get(row["key"])
+    return bool(row.get("notebook_url") or row.get("youtube_explainer") or row.get("youtube_short")
+                or saved.get("notebook_id") or saved["tasks"] or saved["uploads"])
+
+
+def _same_report(row: dict, e: EarningsEvent) -> bool:
+    """`row` is the same report as `e` under another date: calendars move dates, sometimes by
+    a day every day. Quarterly reports are about 90 days apart."""
+    return (row["key"].split("|")[0] == e.ticker and row["key"] != make_key(e.ticker, e.date)
+            and bool(row.get("earnings_date"))
+            and abs((dt.date.fromisoformat(row["earnings_date"]) - e.date).days) <= 30)
+
+
 def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent]:
     """Add/refresh a row for every qualifying report from the window start to the lookahead."""
     until = day + dt.timedelta(days=int(cfg.selection.get("lookahead_days", 7)))
     events = fetch_events(cfg, day, until)
     start, rows = _window_start(cfg, day), {r["key"]: r for r in status.rows()}
+    state = State(cfg.path(cfg.storage.state_db))
     by_ticker: dict[str, EarningsEvent] = {}
     for e in events:  # Trading Economics first, so it wins a date disagreement with Yahoo
         if start <= e.date <= until and qualifies(e, cfg.selection):
@@ -215,14 +231,23 @@ def sync_calendar(cfg, day: dt.date, status: ReportStatus) -> list[EarningsEvent
         key, fields = make_key(e.ticker, e.date), row_fields(e)
         row = rows.get(key)
         if row is None:
+            others = [r for r in rows.values() if _same_report(r, e)]
+            # Already made (or being made, or skipped) under its earlier date: not a new report.
+            kept = next((r for r in others
+                         if (r.get("stage") in (DONE, SKIP) or _work_started(r, state))
+                         and not (_period(e) and r.get("period") and r["period"] != _period(e))),
+                        None)
+            if kept:
+                log.info("%s on %s is the report already in the queue as %s (%s)", e.ticker,
+                         e.date, kept["key"], kept.get("stage") or PENDING)
+                continue
             fields["stage"] = SCHEDULED if e.date > day else PENDING
             log.info("New report in the queue: %s %s on %s", e.ticker, _period(e), e.date)
             # A report that moved to another date: drop its old, never-started row.
-            for k, r in rows.items():
-                if (k.split("|")[0] == e.ticker and r.get("stage") == SCHEDULED
-                        and abs((dt.date.fromisoformat(r["earnings_date"]) - e.date).days) <= 30):
+            for r in others:
+                if r.get("stage") in (SCHEDULED, PENDING) and not _work_started(r, state):
                     log.info("%s moved from %s to %s", e.ticker, r["earnings_date"], e.date)
-                    status.remove(k)
+                    status.remove(r["key"])
         if _period(e) and not (row or {}).get("period"):
             fields["period"] = _period(e)
         status.update(key, **fields)

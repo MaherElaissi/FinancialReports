@@ -92,6 +92,54 @@ def test_sync_adds_window_and_lookahead(tmp_path, monkeypatch):
                                                                  None, status)]
 
 
+def _unc(day, fiscal="Q4"):
+    from e2v.calendar_te import EarningsEvent
+
+    return EarningsEvent(
+        date=day, name="United Corporations Ord", symbol="UNC:CN", eps_actual=None,
+        eps_consensus=None, eps_previous=None, revenue_actual=None, revenue_consensus=None,
+        revenue_previous=None, market_cap=1.6e9, market_cap_text="1.6B", fiscal=fiscal,
+        session="PM", importance=1, te_url=None, source="yahoo", fiscal_year=2026)
+
+
+def _unc_sync(tmp_path, monkeypatch):
+    """(status, state, sync): sync(n) reads a calendar that lists UNC on Dec n, on that day."""
+    from e2v import pipeline
+    from e2v.state import State
+
+    cfg = _cfg(tmp_path, min_importance=1, min_market_cap=1e9)
+    status = pipeline._status(cfg)
+
+    def sync(n, **kw):
+        day = dt.date(2026, 12, n)
+        monkeypatch.setattr(pipeline, "fetch_events", lambda *a, **k: [_unc(day, **kw)])
+        pipeline.sync_calendar(cfg, day, status)
+        return [r["key"] for r in status.rows()]
+
+    return status, State(tmp_path / "state.db"), sync
+
+
+def test_report_that_moves_every_day_stays_one_row(tmp_path, monkeypatch):
+    status, _, sync = _unc_sync(tmp_path, monkeypatch)
+    assert sync(7) == ["UNC|2026-12-07"]
+    assert status.get("UNC|2026-12-07")["stage"] == "pending"  # added on its own date
+    status.update("UNC|2026-12-07", last_error="waiting: NotebookLM usage is 61%")
+    assert sync(8) == ["UNC|2026-12-08"]
+    assert sync(9) == ["UNC|2026-12-09"]
+
+
+def test_moved_report_is_not_made_twice(tmp_path, monkeypatch):
+    status, state, sync = _unc_sync(tmp_path, monkeypatch)
+    sync(7)
+    # Work started, known only to the state db (the CSV was open in Excel).
+    state.upsert("UNC|2026-12-07", notebook_id="nb1")
+    assert sync(8) == ["UNC|2026-12-07"]
+    status.update("UNC|2026-12-07", stage="done")
+    assert sync(9) == ["UNC|2026-12-07"]
+    # Another quarter is another report.
+    assert sync(10, fiscal="Q1") == ["UNC|2026-12-07", "UNC|2026-12-10"]
+
+
 def test_session_filter_only_applies_to_today(tmp_path, monkeypatch):
     from e2v import pipeline
 
