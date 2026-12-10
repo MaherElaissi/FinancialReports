@@ -291,18 +291,72 @@ def queue(cfg, day: dt.date, session: str | None, status: ReportStatus,
 
 # ---------------------------------------------------------------- one report
 
+DASHBOARD_URL = "http://127.0.0.1:8765/"
+
+
+def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportStatus,
+            saved_page: str | None) -> tuple[list[Path], str | None, list[str]]:
+    """The saved page gave nothing: look for the report with Google, and alert the user that
+    the link needs an update. Returns what collect_documents does."""
+    pdfs, page, urls = collector.collect_documents(event, cfg, run_dir, ("discovered",))
+    if not pdfs:
+        try:
+            pdfs, page, urls = collector.search_documents(event, cfg, run_dir)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Report search failed: %s", exc)
+    problem = ("The saved link gave no PDFs for this report (not posted yet, moved, or the site "
+               "blocks the job)." if saved_page else "No results page is saved for this company.")
+    source = collector.load_sources(cfg.path(cfg.documents.ir_sources_file)).get(event.ticker) or {}
+    if pdfs and page in collector.source_urls(source, event):
+        status.update(key, link_alert="", link_suggestion="", news_links="")  # saved just now
+    elif pdfs:
+        found = f"{problem} {len(pdfs)} PDF(s) were found with a Google search and used."
+        status.update(key, link_alert=found, news_links="",
+                      link_suggestion="" if ".pdf" in page.lower() else page)
+        notify.notify(cfg.notify.get("method", "none"), f"Update the link: {event.name}",
+                      f"{found}\n{page}\n\nUpdate the link for the next report: {DASHBOARD_URL}")
+    else:
+        page, news = saved_page, []
+        try:
+            news = llm.find_news_links(cfg.llm.model, event.name, event.ticker, event.fiscal or "",
+                                       str(event.date), 3, [])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("News search failed: %s", exc)
+        status.update(key, link_alert=f"{problem} A Google search found no PDFs either.",
+                      link_suggestion="", news_links=" | ".join(news), searched_on=_today(cfg))
+    return pdfs, page, urls
+
+
+class NoPdfsYet(Exception):
+    """The report's PDFs are not available: it waits, no video is made from news alone."""
+
+
 def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportStatus) -> dict:
-    """Download the PDFs and find news links once; later runs read them from sources.json."""
+    """Download the PDFs and find news links once; later runs read them from sources.json.
+
+    PDFs come from the saved results page, else from the run folder (saved there by hand), else,
+    once a day, from a Google search. If the saved page didn't give them, the row gets a
+    link alert for the dashboard. Without any PDF raises NoPdfsYet."""
     path = run_dir / "sources.json"
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     status.update(key, stage=DOCUMENTS)
-    pdfs, ir_url, pdf_urls = collector.collect_documents(event, cfg, run_dir)
-    quarter, year = collector.infer_period(event, pdf_urls)
+    pdfs, ir_url, pdf_urls = collector.collect_documents(event, cfg, run_dir, ("configured",))
+    if pdfs:
+        status.update(key, link_alert="", link_suggestion="", news_links="")
+    else:  # saved there by hand, for sites that refuse the job (BRP)
+        pdfs = [p for p in sorted(run_dir.glob("*.pdf")) if p.read_bytes()[:5] == b"%PDF-"]
+    if not pdfs and status.get(key).get("searched_on") != str(_today(cfg)):
+        pdfs, ir_url, pdf_urls = _search(event, cfg, run_dir, key, status, ir_url)
+    # The file names too: some sites' PDF links are only an id (/static-files/<id>).
+    quarter, year = collector.infer_period(event, pdf_urls + [p.name for p in pdfs])
     period = f"{quarter} {year}" if quarter else str(year)
     log.info("%s %s: %d PDFs from %s", event.ticker, period, len(pdfs), ir_url)
     status.update(key, period=period, ir_page=ir_url, report_links=" | ".join(pdf_urls),
                   pdfs_found=len(pdfs))
+    if not pdfs:
+        raise NoPdfsYet(f"no report PDFs found on {ir_url or 'any results page'}. "
+                        f"To go ahead, save them in {run_dir}")
     news: list[str] = []
     try:
         news = llm.find_news_links(cfg.llm.model, event.name, event.ticker, period,
@@ -311,9 +365,6 @@ def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: Repor
     except Exception as exc:  # noqa: BLE001
         log.warning("News search failed: %s", exc)
     status.update(key, news_links_found=len(news))
-    if not pdfs and not news:
-        raise RuntimeError("No documents or news found - results not posted yet, or check "
-                           "ir_sources.yaml for this ticker")
     docs = {"ir_url": ir_url, "pdfs": [p.name for p in pdfs], "pdf_urls": pdf_urls,
             "news": news, "quarter": quarter, "year": year}
     path.write_text(json.dumps(docs, indent=2), encoding="utf-8")
@@ -323,9 +374,8 @@ def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: Repor
 def _docs_without_collecting(event: EarningsEvent, cfg, run_dir: Path) -> dict:
     """Metadata inputs for videos made by an older version that wrote no sources.json."""
     quarter, year = collector.infer_period(event, [p.name for p in sorted(run_dir.glob("*.pdf"))])
-    ir_url = (collector.load_sources(cfg.path(cfg.documents.ir_sources_file))
-              .get(event.ticker) or {}).get("ir_url")
-    return {"ir_url": ir_url, "pdfs": [], "pdf_urls": [], "news": [], "quarter": quarter,
+    source = collector.load_sources(cfg.path(cfg.documents.ir_sources_file)).get(event.ticker) or {}
+    return {"ir_url": next(iter(collector.source_urls(source, event)), None), "pdfs": [], "pdf_urls": [], "news": [], "quarter": quarter,
             "year": year}
 
 
@@ -487,6 +537,8 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
             return True, ("videos ready: dry run, not uploaded" if dry_run
                           else "published: " + " ".join(summary.split("\n")[-1:]))
         return True, "already done: nothing left to do"
+    except NoPdfsYet as exc:
+        return _wait_for_pdfs(row, cfg, status, dry_run, day or _today(cfg), exc)
     except Exception as exc:  # noqa: BLE001
         tb = traceback.format_exc()
         log.error("Failed %s: %s\n%s", key, exc, tb)
@@ -508,6 +560,31 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
             notify.notify(method, f"Error (attempt {attempts}/{limit}): {name}",
                           f"{exc}\n\nThe next run continues where this one stopped.")
             return False, f"error: attempt {attempts}/{limit}, retried next run: {exc}"
+
+
+def _wait_for_pdfs(row: dict, cfg, status: ReportStatus, dry_run: bool, day: dt.date,
+                   exc: NoPdfsYet) -> tuple[bool, str]:
+    """Leave the report for a later run without using an attempt; give up after
+    documents.wait_for_pdfs_days. Notifies the first time and when giving up."""
+    key, method = row["key"], cfg.notify.get("method", "none")
+    name, days = row.get("company") or key, int(cfg.documents.get("wait_for_pdfs_days", 14))
+    log.info("No PDFs for %s: %s", key, exc)
+    if not dry_run and (day - dt.date.fromisoformat(row["earnings_date"])).days > days:
+        status.update(key, stage=FAILED, last_error=f"gave up after {days} days: {exc}"[:500])
+        ticker, date = key.split("|")
+        notify.notify(method, f"FAILED: {name}",
+                      f"After {days} days, {exc}\n\nThen retry with:\n"
+                      f"python -m e2v.pipeline run --ticker {ticker} --date {date}")
+        return False, f"gave up: after {days} days: {exc}"
+    # Back to pending: nothing has started, so the calendar may still move the report.
+    status.update(key, stage=PENDING, last_error=f"waiting: {exc}"[:500])
+    if not dry_run and row.get("pdfs_found") != "0":  # "0": an earlier run already said so
+        news = status.get(key).get("news_links", "").replace(" | ", "\n")
+        notify.notify(method, f"Waiting for PDFs: {name}",
+                      f"{exc}\nOr update the link on the dashboard: {DASHBOARD_URL}\n\n"
+                      + (f"News about the report:\n{news}\n\n" if news else "")
+                      + f"Every run looks again, for {days} days after the report date.")
+    return True, f"waiting: {exc}"
 
 
 def _forced_row(cfg, args, day: dt.date, status: ReportStatus, events) -> dict | None:
@@ -658,7 +735,8 @@ def _run(cfg, args, job: Job) -> int:
                 continue
         # Uploading finished videos, or waiting for videos already generating, is free.
         # Starting videos uses the NotebookLM quota: check the limits first.
-        if new_videos(cfg, row, state):
+        starts_videos = bool(new_videos(cfg, row, state))
+        if starts_videos:
             if budget <= 0:
                 log.info("Leaving %s for a later run (max_companies_per_run reached)", row["key"])
                 job.note(row["key"], "waiting: max_companies_per_run reached")
@@ -674,6 +752,8 @@ def _run(cfg, args, job: Job) -> int:
         ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day)
         job.note(row["key"], outcome)
         failures += not ok
+        if starts_videos and outcome.startswith("waiting"):
+            budget += 1  # no PDFs, so no videos were started: the next report may use the slot
     if not args.dry_run:
         _catch_up(cfg, state, status, job)
     if not args.dry_run and not args.date:

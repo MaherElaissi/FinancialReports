@@ -20,6 +20,8 @@ COLUMNS = [
     "ir_page", "report_links", "pdfs_found", "news_links_found",
     "notebook", "notebook_url", "sources_uploaded",
     "explainer_status", "short_status", "youtube_explainer", "youtube_short",
+    # The saved results page gave no PDFs: shown as an alert on the dashboard until it is fixed.
+    "link_alert", "link_suggestion", "news_links", "searched_on",
     "last_error", "updated_at",
 ]
 
