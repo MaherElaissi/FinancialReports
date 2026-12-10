@@ -104,10 +104,10 @@ def _log_link(job: dict, logs_dir: Path) -> str:
 def _checks_html(checks: dict[str, dict]) -> str:
     """One row per service from data/checks.json (the last `check`, CLI or button)."""
     out = []
-    for name in ("NotebookLM", "Gemini", "YouTube"):
+    for name in ("NotebookLM", "Gemini", "YouTube", "Notifications"):
         c = checks.get(name)
         if not c:
-            out.append(f'<tr><td class="co">{name}</td><td>{_badge("Not checked", "muted")}</td>'
+            out.append(f'<tr><td class="co">{name}</td><td>{_badge("None sent yet" if name == "Notifications" else "Not checked", "muted")}</td>'
                        f'<td class="dim">-</td><td></td></tr>')
             continue
         fix = f'<div class="dim">Fix: {_e(c.get("fix"))}</div>' if c.get("fix") else ""
@@ -150,6 +150,17 @@ def _next_run_html(tasks: list[dict] | None, now: dt.datetime, running: bool) ->
                     f'</div>' for t in planned[1:2])
     return (f'<div class="value">{_e(_when(at.isoformat()))}</div>'
             f'<div class="sub">{" · ".join(parts)}</div>{later}')
+
+
+def _notify_alert(checks: dict[str, dict]) -> str:
+    """Banner while the last notification could not be sent: nothing else would tell the user."""
+    c = checks.get("Notifications")
+    if not c or c.get("ok"):
+        return ""
+    return (f'<div class="card" style="margin-top:16px"><div class="alert" role="alert">'
+            f'<span class="co">Notifications are not reaching you</span> '
+            f'<span class="dim">{_e(_when(c.get("at")))}</span><div>{_e(c.get("detail"))}</div>'
+            f'<div class="dim">Fix: {_e(c.get("fix"))}</div></div></div>')
 
 
 def _alerts_html(rows: list[dict]) -> str:
@@ -277,7 +288,7 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
     return PAGE.format(now=_e(f"{now:%a %b} {now.day}, {now:%H:%M}"), tiles=tiles_html,
                        filters=filter_html, reports=reports_html, jobs=jobs_html,
                        checks=_checks_html(checks or {}), run_btn=run_btn,
-                       alerts=_alerts_html(rows))
+                       alerts=_notify_alert(checks or {}) + _alerts_html(rows))
 
 
 def page_path(cfg) -> Path:

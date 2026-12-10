@@ -167,6 +167,8 @@ Double-clicking the desktop shortcut starts the dashboard in a minimized window 
 
 **Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
 
+**Notifications** in the same panel is the result of the last notification the job sent. If it could not be sent (no topic in `.env`, ntfy refused it, ...), a warning stays at the top of the dashboard until one goes through.
+
 **To use the Check connections button:**
 
 1. Open the Python environment (see *Open the Python environment* above), then start the dashboard:

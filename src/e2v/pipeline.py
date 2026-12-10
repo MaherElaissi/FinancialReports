@@ -32,7 +32,7 @@ import traceback
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import (collector, dashboard, llm, metadata, notify, scheduler, thumbnail, video_tools,
+from . import (check, collector, dashboard, llm, metadata, notify, scheduler, thumbnail, video_tools,
                youtube)
 from .calendar_te import EarningsEvent, fetch_calendar, parse_money
 from .calendar_yahoo import fetch_yahoo
@@ -153,6 +153,17 @@ def needs_notebooklm(cfg, row: dict, state: State) -> bool:
     return bool(new_videos(cfg, row, state)) or (row.get("stage") or PENDING) == NOTEBOOK
 
 
+def _notify(cfg, title: str, message: str) -> None:
+    """Send a notification and record the result, so the dashboard shows when one failed."""
+    method = cfg.notify.get("method", "none")
+    error = notify.notify(method, title, message)
+    if method != "none":
+        check.save_results(cfg, [{
+            "name": "Notifications", "ok": not error,
+            "detail": f"not sent: {error}. Message: {title}" if error else f"{method}: sent '{title}'",
+            "fix": "check the notify settings in .env and config.yaml" if error else ""}])
+
+
 def signed_out_blocker(cfg, job: "Job | None" = None) -> str | None:
     """Check the NotebookLM sign-in once per run; run `notebooklm login` if it expired.
     Returns why NotebookLM can't be used now, or None. Notifies when it stays signed out."""
@@ -163,7 +174,7 @@ def signed_out_blocker(cfg, job: "Job | None" = None) -> str | None:
         log.error(reason)
         if job:
             job.note("*", reason)
-        notify.notify(cfg.notify.get("method", "none"), "NotebookLM is signed out",
+        _notify(cfg, "NotebookLM is signed out",
                       "The job can't make videos until you sign in again: run notebooklm login "
                       "(or python -m e2v.pipeline check). Reports wait without using attempts.")
     return reason
@@ -313,7 +324,7 @@ def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportSt
         found = f"{problem} {len(pdfs)} PDF(s) were found with a Google search and used."
         status.update(key, link_alert=found, news_links="",
                       link_suggestion="" if ".pdf" in page.lower() else page)
-        notify.notify(cfg.notify.get("method", "none"), f"Update the link: {event.name}",
+        _notify(cfg, f"Update the link: {event.name}",
                       f"{found}\n{page}\n\nUpdate the link for the next report: {DASHBOARD_URL}")
     else:
         page, news = saved_page, []
@@ -524,15 +535,15 @@ def set_thumbnail(cfg, svc, state: State, key: str, event, kind: str, video_id: 
 def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
              allow_generate: bool = True, day: dt.date | None = None) -> tuple[bool, str]:
     """Process one row, recording failures in the CSV. Returns (success, what happened)."""
-    key, method = row["key"], cfg.notify.get("method", "none")
+    key = row["key"]
     name = row.get("company") or key
     log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
     try:
         summary = process_report(row, cfg, state, status, dry_run, allow_generate, day)
         if summary:
             status.update(key, attempts=0)
-            notify.notify(method, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
-                                  f"{row.get('period') or ''}", summary)
+            _notify(cfg, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
+                         f"{status.get(key).get('period') or ''}".rstrip(), summary)
             print(summary)
             return True, ("videos ready: dry run, not uploaded" if dry_run
                           else "published: " + " ".join(summary.split("\n")[-1:]))
@@ -551,13 +562,13 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
         retry = f"python -m e2v.pipeline run --ticker {ticker} --date {date}"
         if attempts >= limit:
             status.update(key, attempts=attempts, stage=FAILED)
-            notify.notify(method, f"FAILED: {name}",
+            _notify(cfg, f"FAILED: {name}",
                           f"{exc}\n\nGave up after {attempts} attempts. Retry with:\n{retry}"
                           f"\n\n{tb[-1500:]}")
             return False, f"gave up: after {attempts} attempts: {exc}"
         else:
             status.update(key, attempts=attempts)
-            notify.notify(method, f"Error (attempt {attempts}/{limit}): {name}",
+            _notify(cfg, f"Error (attempt {attempts}/{limit}): {name}",
                           f"{exc}\n\nThe next run continues where this one stopped.")
             return False, f"error: attempt {attempts}/{limit}, retried next run: {exc}"
 
@@ -566,13 +577,13 @@ def _wait_for_pdfs(row: dict, cfg, status: ReportStatus, dry_run: bool, day: dt.
                    exc: NoPdfsYet) -> tuple[bool, str]:
     """Leave the report for a later run without using an attempt; give up after
     documents.wait_for_pdfs_days. Notifies the first time and when giving up."""
-    key, method = row["key"], cfg.notify.get("method", "none")
+    key = row["key"]
     name, days = row.get("company") or key, int(cfg.documents.get("wait_for_pdfs_days", 14))
     log.info("No PDFs for %s: %s", key, exc)
     if not dry_run and (day - dt.date.fromisoformat(row["earnings_date"])).days > days:
         status.update(key, stage=FAILED, last_error=f"gave up after {days} days: {exc}"[:500])
         ticker, date = key.split("|")
-        notify.notify(method, f"FAILED: {name}",
+        _notify(cfg, f"FAILED: {name}",
                       f"After {days} days, {exc}\n\nThen retry with:\n"
                       f"python -m e2v.pipeline run --ticker {ticker} --date {date}")
         return False, f"gave up: after {days} days: {exc}"
@@ -580,7 +591,7 @@ def _wait_for_pdfs(row: dict, cfg, status: ReportStatus, dry_run: bool, day: dt.
     status.update(key, stage=PENDING, last_error=f"waiting: {exc}"[:500])
     if not dry_run and row.get("pdfs_found") != "0":  # "0": an earlier run already said so
         news = status.get(key).get("news_links", "").replace(" | ", "\n")
-        notify.notify(method, f"Waiting for PDFs: {name}",
+        _notify(cfg, f"Waiting for PDFs: {name}",
                       f"{exc}\nOr update the link on the dashboard: {DASHBOARD_URL}\n\n"
                       + (f"News about the report:\n{news}\n\n" if news else "")
                       + f"Every run looks again, for {days} days after the report date.")

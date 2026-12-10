@@ -99,11 +99,11 @@ def check_all(cfg, only: list[str] | None = None) -> list[dict]:
             log.debug("%s check failed", name, exc_info=True)
             msg = " ".join(str(exc).split())[:300] or type(exc).__name__
             out.append({"name": name, "ok": False, "detail": msg, "fix": fix})
-    _save(cfg, out)
+    save_results(cfg, out)
     return out
 
 
-def _save(cfg, results: list[dict]) -> None:
+def save_results(cfg, results: list[dict]) -> None:
     """Merge into data/checks.json, so `check youtube` keeps the others' last results."""
     path = results_file(cfg)
     now = dt.datetime.now().isoformat(timespec="seconds")
