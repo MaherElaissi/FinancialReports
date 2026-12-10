@@ -155,9 +155,12 @@ Custom thumbnails need a verified channel. YouTube also accepts only about 10 th
 
 ```powershell
 python -m e2v.pipeline dashboard
+.\scripts\dashboard.ps1 -CreateShortcut   # once: desktop shortcut "Financial Reports Dashboard"
 ```
 
-Starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
+Double-clicking the desktop shortcut starts the dashboard in a minimized window and opens it in the browser. If the dashboard is already running, the shortcut only opens the page. Close that window to stop the dashboard.
+
+`python -m e2v.pipeline dashboard` starts a small local server at http://127.0.0.1:8765/ (this computer only; `--port` to change it, Ctrl+C to stop) and opens it in the browser. The page shows when each job ran, how long it took and what it did with each report (published, waiting for NotebookLM quota, error and retry, ...) with a link to its log, plus every report with its status, PDFs, notebook and YouTube links. The pipeline rewrites the page at the start and end of every run and after each report, and an open tab reloads every minute, so you can watch a run live.
 
 **Connections** at the top shows the last result of the NotebookLM, Gemini and YouTube check. **Check connections** runs it again (about 10 seconds) and reloads the page. Only the server can run it, so the button works on http://127.0.0.1:8765/, not when you open `data/dashboard.html` directly. That file is still rewritten by every run and can be bookmarked without the server. `python -m e2v.pipeline dashboard --file` opens it that way.
 
