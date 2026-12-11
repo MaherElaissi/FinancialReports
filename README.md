@@ -207,6 +207,20 @@ Get-ScheduledTask -TaskName 'FinancialReports*' | Get-ScheduledTaskInfo | Select
 - Move `data/state.db` to **Firestore** or a GCS bucket, because the Cloud Run filesystem is temporary.
 - YouTube and NotebookLM are separate consumer products. Being on GCP doesn't remove any OAuth step.
 
+## Security checks (GitHub)
+
+The repository is public, so these run for free on every push and pull request to `main`, and every Monday:
+
+| Check | File | Looks for |
+|---|---|---|
+| **CodeQL** | `.github/workflows/codeql.yml` | code an attacker could abuse (injection, path traversal, SSRF, secrets in logs) in the Python code and the workflows. Results: *Security → Code scanning*. |
+| **gitleaks** | `.github/workflows/security.yml` | API keys, tokens and passwords in **any commit** of the history |
+| **pip-audit** | `.github/workflows/security.yml` | known vulnerabilities (CVEs) in `requirements.txt` |
+| **bandit** | `.github/workflows/security.yml` | risky Python patterns (shell injection, unsafe YAML, SQL built from strings) |
+| **Dependabot** | `.github/dependabot.yml` | weekly pull requests for security fixes in Python packages and GitHub Actions |
+
+Secrets never go in the repository: `.env`, `secrets/` (YouTube token), `data/` and the NotebookLM sign-in (`~/.notebooklm`) are ignored by git.
+
 ## Known limits and gotchas
 
 - **NotebookLM via notebooklm-py can break** when Google changes its internal API, so pin a working version. If it breaks for long, swap `videogen_notebooklm.py` for a self-built backend (LLM script → slides → Kokoro TTS → ffmpeg) with the same `generate_videos()` signature.

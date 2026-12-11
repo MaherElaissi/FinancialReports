@@ -717,3 +717,13 @@ def test_waiting_for_pdfs_ends(tmp_path, monkeypatch):
                                     day=dt.date(2026, 12, 18))
     assert not ok and outcome.startswith("gave up") and made == []
     assert status.get("RY|2026-12-03")["stage"] == "failed" and notes == ["FAILED: Royal Bank of Canada"]
+def test_state_upsert_only_sets_known_columns(tmp_path):
+    import pytest
+    from e2v.state import State
+
+    state = State(tmp_path / "state.db")
+    state.upsert("RY|2026-12-03", notebook_id="nb1", generation_day="2026-12-03")
+    assert state.get("RY|2026-12-03")["notebook_id"] == "nb1"
+    with pytest.raises(ValueError):
+        state.upsert("RY|2026-12-03", **{"notebook_id=1; DROP TABLE runs; --": "x"})
+

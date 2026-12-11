@@ -1,0 +1,18 @@
+# Dependabot: opens pull requests when a dependency (Python packages, GitHub Actions used by
+# the workflows) has a security fix or a new version. Weekly, grouped to keep it quiet.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
