@@ -1,3 +1,7 @@
+BB:
+  ir_url: https://investors.blackberry.com/
+  name: Blackberry
+  verified: true
 BMO:
   ir_url: https://www.bmo.com/main/about-bmo/banking/investor-relations/financial-information
   name: Bank of Montreal
@@ -12,14 +16,54 @@ CM:
   ir_url: https://www.cibc.com/en/about-cibc/investor-relations/quarterly-results.html
   name: CIBC
   verified: false
+DOL:
+  ir_url: https://www.dollarama.com/en-CA/corp/financial-reporting
+  name: Dollarama
+  verified: true
+DOO:
+  ir_url: https://news.brp.com/investors/financial-documents/quarterly-results
+  name: BRP Inc.
+  verified: true
 DSG:
   ir_url: https://www.descartes.com/who-we-are/investor-relations/financial-information
   name: The Descartes Systems Group Inc.
   verified: false
+EMP.A:
+  ir_url: https://www.empireco.ca/quarterly-reports
+  name: Empire Company
+  verified: true
+EQB:
+  ir_url: https://eqb.investorroom.com/{year}
+  name: EQB Inc.
+  verified: true
+GGD:
+  ir_url: https://gogoldresources.com/investors/financial-reports/{year}/
+  name: GoGold Resources Inc.
+  verified: true
+GRGD:
+  ir_url: https://investors.groupedynamite.com/{year}
+  name: Groupe Dynamite Inc.
+  verified: true
+LB:
+  ir_url: https://www.laurentianbank.ca/en/about-us/investor-relations/quarterly-results
+  name: Laurentian Bank of Canada
+  verified: true
+MDI:
+  ir_url: https://www.majordrilling.com/investors/quarterly-reports/
+  name: Major Drilling Group International Inc.
+  verified: true
+MEQ:
+  ir_url: https://www.mainst.biz/investors/company-docs/quarterly
+  name: Mainstreet Equity Corp.
+  verified: true
 NA:
   ir_url: https://www.nbc.ca/about-us/investors/quarterly-results.html
   name: National Bank of Canada
   verified: false
+NWC:
+  ir_url: https://www.northwest.ca/investors/quarterly-reports
+  name: North West Company
+  verified: true
 RY:
   ir_url: https://www.rbc.com/investor-relations/financial-information.html
   name: Royal Bank of Canada
@@ -28,3 +72,7 @@ TD:
   ir_url: https://www.td.com/ca/en/about-td/for-investors/investor-relations/financial-information/financial-reports/quarterly-results
   name: TD Bank
   verified: false
+UNC:
+  ir_url: https://www.ucorp.ca/financial-statements
+  name: United Corporations Ord
+  verified: true

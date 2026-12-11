@@ -11,6 +11,7 @@ import html
 import logging
 import re
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from .report_status import (DOCUMENTS, DONE, FAILED, NOTEBOOK, PENDING, READY, SCHEDULED, SKIP,
                             UPLOADING, ReportStatus)
@@ -103,10 +104,10 @@ def _log_link(job: dict, logs_dir: Path) -> str:
 def _checks_html(checks: dict[str, dict]) -> str:
     """One row per service from data/checks.json (the last `check`, CLI or button)."""
     out = []
-    for name in ("NotebookLM", "Gemini", "YouTube"):
+    for name in ("NotebookLM", "Gemini", "YouTube", "Notifications"):
         c = checks.get(name)
         if not c:
-            out.append(f'<tr><td class="co">{name}</td><td>{_badge("Not checked", "muted")}</td>'
+            out.append(f'<tr><td class="co">{name}</td><td>{_badge("None sent yet" if name == "Notifications" else "Not checked", "muted")}</td>'
                        f'<td class="dim">-</td><td></td></tr>')
             continue
         fix = f'<div class="dim">Fix: {_e(c.get("fix"))}</div>' if c.get("fix") else ""
@@ -149,6 +150,49 @@ def _next_run_html(tasks: list[dict] | None, now: dt.datetime, running: bool) ->
                     f'</div>' for t in planned[1:2])
     return (f'<div class="value">{_e(_when(at.isoformat()))}</div>'
             f'<div class="sub">{" · ".join(parts)}</div>{later}')
+
+
+def _notify_alert(checks: dict[str, dict]) -> str:
+    """Banner while the last notification could not be sent: nothing else would tell the user."""
+    c = checks.get("Notifications")
+    if not c or c.get("ok"):
+        return ""
+    return (f'<div class="card" style="margin-top:16px"><div class="alert" role="alert">'
+            f'<span class="co">Notifications are not reaching you</span> '
+            f'<span class="dim">{_e(_when(c.get("at")))}</span><div>{_e(c.get("detail"))}</div>'
+            f'<div class="dim">Fix: {_e(c.get("fix"))}</div></div></div>')
+
+
+def _alerts_html(rows: list[dict]) -> str:
+    """Reports whose saved results page gave no PDFs, each with a box to update the link."""
+    out = []
+    for r in rows:
+        if not r.get("link_alert") or r.get("stage") == SKIP:
+            continue
+        q = quote_plus(f"{r.get('company') or r.get('symbol')} {r.get('period') or (r.get('earnings_date') or '')[:4]} "
+                       f"quarterly results")
+        links = [_link(r.get("link_suggestion") or "", "page where the PDFs were found"),
+                 _link(r.get("ir_page") or "", "page tried")
+                 if r.get("ir_page") != r.get("link_suggestion") else "",
+                 *(_link(u, f"news {i}") for i, u in
+                   enumerate(filter(None, (r.get("news_links") or "").split(" | ")), 1)),
+                 _link(f"https://www.google.com/search?q={q}", "search Google"),
+                 _link(f"https://www.bing.com/news/search?q={q}", "search Bing News")]
+        out.append(
+            f'<div class="alert"><div><span class="co">{_e(r.get("company") or r["key"])}</span> '
+            f'<span class="dim">{_e(r.get("symbol"))} · {_e(r.get("earnings_date"))}</span></div>'
+            f'<div>{_e(r["link_alert"])}</div><div class="alert-links">'
+            f'{" · ".join(x for x in links if x)}</div>'
+            f'<form class="link-form" data-key="{_e(r["key"])}">'
+            f'<input type="url" required aria-label="Results page of {_e(r.get("company"))}" '
+            f'placeholder="https://… page that lists the quarterly PDFs" '
+            f'value="{_e(r.get("link_suggestion"))}">'
+            f'<button class="btn" type="submit">Save link</button>'
+            f'<span class="link-msg dim" role="status"></span></form></div>')
+    if not out:
+        return ""
+    return (f'<h2>Links to update <span class="badge warn">{len(out)}</span></h2>'
+            f'<div class="card">{"".join(out)}</div>')
 
 
 def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
@@ -243,7 +287,8 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
                '<button class="btn" id="run-btn" type="button">Run job now</button>')
     return PAGE.format(now=_e(f"{now:%a %b} {now.day}, {now:%H:%M}"), tiles=tiles_html,
                        filters=filter_html, reports=reports_html, jobs=jobs_html,
-                       checks=_checks_html(checks or {}), run_btn=run_btn)
+                       checks=_checks_html(checks or {}), run_btn=run_btn,
+                       alerts=_notify_alert(checks or {}) + _alerts_html(rows))
 
 
 def page_path(cfg) -> Path:
@@ -274,7 +319,6 @@ def write(cfg) -> Path | None:
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="60">
 <title>Financial Reports</title>
 <style>
 :root {{
@@ -336,12 +380,20 @@ ul.notes {{ margin: 0; padding: 0; list-style: none; }} ul.notes li {{ margin: 2
 #check-msg {{ font-size: 12px; margin-right: auto; margin-left: 12px; }}
 .head-right {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
 #run-msg {{ font-size: 12px; }}
+.alert {{ padding: 12px 16px; border-bottom: 1px solid var(--line); border-left: 4px solid var(--warn); }}
+.alert:last-child {{ border-bottom: 0; }}
+.alert-links {{ font-size: 13px; margin: 4px 0 8px; }}
+.link-form {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+.link-form input {{ flex: 1 1 320px; max-width: 640px; padding: 6px 10px; font: inherit; font-size: 13px;
+  color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }}
+.link-msg {{ font-size: 12px; }}
 </style></head>
 <body><main>
 <header><h1>Financial Reports</h1><div class="head-right">
 <span class="dim">Updated {now} · reloads every minute</span><span id="run-msg" class="dim"></span>
 {run_btn}</div></header>
 <section class="tiles">{tiles}</section>
+{alerts}
 
 <div class="section-head"><h2>Connections</h2><span id="check-msg" class="dim"></span>
 <button class="btn" id="check-btn" type="button">Check connections</button></div>
@@ -375,6 +427,33 @@ document.querySelectorAll(".filters button").forEach(b => b.addEventListener("cl
 let saved = "all";
 try {{ saved = localStorage.getItem(KEY) || "all"; }} catch (e) {{}}
 if (document.querySelector(`.filters button[data-f="${{saved}}"]`)) apply(saved);
+
+// Reload every minute, but not while a link is being typed.
+setInterval(() => {{
+  const typing = [...document.querySelectorAll(".link-form input")].some(i =>
+    i === document.activeElement || i.value !== i.defaultValue);
+  if (!typing) location.reload();
+}}, 60000);
+
+document.querySelectorAll(".link-form").forEach(form => form.addEventListener("submit", async ev => {{
+  ev.preventDefault();
+  const msg = form.querySelector(".link-msg"), btn = form.querySelector("button");
+  const input = form.querySelector("input");
+  const fail = text => {{ msg.textContent = text; msg.className = "link-msg bad-text"; btn.disabled = false; }};
+  if (!location.protocol.startsWith("http"))
+    return fail("Saving needs the dashboard server: run python -m e2v.pipeline dashboard");
+  btn.disabled = true; msg.className = "link-msg dim"; msg.textContent = "Saving…";
+  try {{
+    const r = await fetch("/api/link", {{ method: "POST",
+      headers: {{ "X-E2V-Check": "1", "Content-Type": "application/json" }},
+      body: JSON.stringify({{ key: form.dataset.key, url: input.value }}) }});
+    const data = await r.json().catch(() => ({{}}));
+    if (!r.ok) return fail("Not saved: " + (data.error || "HTTP " + r.status));
+    msg.textContent = "Saved. The next run uses this link.";
+    input.defaultValue = input.value;
+    setTimeout(() => location.reload(), 2500);
+  }} catch (e) {{ fail("Not saved: is the dashboard server still running?"); }}
+}}));
 
 // Buttons that need the dashboard server (python -m e2v.pipeline dashboard).
 function serverAction(btnId, msgId, url, busyText, onOk) {{

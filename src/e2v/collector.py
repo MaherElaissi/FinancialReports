@@ -6,7 +6,7 @@ import email.utils
 import logging
 import re
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote_plus, urljoin, urlparse
 
 import requests
 import yaml
@@ -37,8 +37,39 @@ def load_sources(path: Path) -> dict:
 
 
 def save_source(path: Path, ticker: str, name: str, url: str) -> None:
+    """Remember the page a report was found on, so next quarter starts there. A link marked
+    `verified: true` is the user's own and is never replaced."""
     data = load_sources(path)
+    if (data.get(ticker) or {}).get("verified"):
+        return
     data[ticker] = {"name": name, "ir_url": url, "verified": False}
+    log.info("Saved %s as the results page of %s for next quarter", url, ticker)
+    path.write_text(yaml.safe_dump(data, sort_keys=True, allow_unicode=True), encoding="utf-8")
+
+
+def source_urls(source: dict, event: EarningsEvent) -> list[str]:
+    """The saved results page(s) to try. `{year}` in an ir_url stands for sites with one page per
+    year: the report's fiscal year if known, then its date's year and the one before (a fiscal
+    year's last report often comes out in the next calendar year)."""
+    url = source.get("ir_url")
+    if not url:
+        return []
+    years = [event.fiscal_year, event.date.year, event.date.year - 1]
+    return list(dict.fromkeys(url.replace("{year}", str(y)) for y in years if y))
+
+
+def by_year(url: str, year: int) -> str:
+    """.../2026 -> .../{year}, so a page for one year still works next year."""
+    return re.sub(rf"/{year}(?=/|$)", "/{year}", url)
+
+
+def set_source(path: Path, ticker: str, name: str, url: str) -> None:
+    """The user's own link for a company (dashboard): verified, so discovery never replaces it."""
+    data = load_sources(path)
+    old = data.get(ticker) or {}
+    same_site = urlparse(old.get("ir_url") or "").netloc == urlparse(url).netloc
+    options = {k: v for k, v in old.items() if k in ("user_agent", "render")} if same_site else {}
+    data[ticker] = {**options, "name": old.get("name") or name, "ir_url": url, "verified": True}
     path.write_text(yaml.safe_dump(data, sort_keys=True, allow_unicode=True), encoding="utf-8")
 
 
@@ -61,7 +92,9 @@ def _get_html(url: str, playwright_fallback: bool, ua: str = UA, render: bool = 
                 browser = p.chromium.launch()
                 page = browser.new_page(user_agent=ua)
                 # Not "networkidle": pages with trackers (bmo.com) never get there.
-                page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                if resp and resp.status >= 400:
+                    log.warning("%s refused the job's browser: HTTP %s", url, resp.status)
                 try:
                     page.wait_for_load_state("networkidle", timeout=10_000)
                 except Exception:  # noqa: BLE001 - still busy: take what has loaded
@@ -73,10 +106,15 @@ def _get_html(url: str, playwright_fallback: bool, ua: str = UA, render: bool = 
     return html
 
 
+def _is_bad(href: str, text: str) -> bool:
+    s = (unquote_plus(href) + " " + text).lower().replace(" ", "-")
+    return any(b in s for b in BAD)
+
+
 def score_link(href: str, text: str, fiscal: str | None, years: tuple[str, ...]) -> int:
-    s = (href + " " + text).lower().replace(" ", "-")
-    if any(b in s for b in BAD):
+    if _is_bad(href, text):
         return -100
+    s = (href + " " + text).lower().replace(" ", "-")
     score = sum(w for k, w in GOOD.items() if k in s)
     if fiscal and fiscal.upper() in QUARTER_WORDS:
         if any(q in s for q in QUARTER_WORDS[fiscal.upper()]):
@@ -89,19 +127,22 @@ def score_link(href: str, text: str, fiscal: str | None, years: tuple[str, ...])
 
 
 PERIOD_PATTERNS = (  # (regex, group of the year, group of the quarter)
+    (re.compile(r"(?<![a-z0-9])fy[\s_-]*(20\d{2}|\d{2})[\s_-]*q([1-4])(?![0-9])"), 1, 2),  # FY27Q3
     (re.compile(r"(?<!\d)(20\d{2})[\s_-]*q([1-4])(?![0-9])"), 1, 2),            # 2026q4, 2026_Q4
     (re.compile(r"(?<![a-z0-9])q([1-4])[\s_-]*(?:f|fy)?[\s_-]*(20\d{2}|\d{2})(?!\d)"), 2, 1),  # q4-2026, Q4F26
     (re.compile(r"(?<!\d)([1-4])q[\s_-]*(20\d{2}|\d{2})(?!\d)"), 2, 1),          # 4q26
     (re.compile(r"(first|second|third|fourth)[\s_-]+quarter[\s_-]+(?:of[\s_-]+)?(?:fiscal[\s_-]+)?"
                 r"(20\d{2})"), 2, 1),                                              # fourth quarter 2026
     (re.compile(r"(20\d{2})[\s_-]+(first|second|third|fourth)[\s_-]+quarter"), 1, 2),
+    (re.compile(r"(?<![a-z0-9])(2\d)q([1-4])(?![0-9])"), 1, 2),                     # 26Q4
+    (re.compile(r"/(20\d{2})/q([1-4])/"), 1, 2),                                   # /2026/Q4/report.pdf
 )
 ANNUAL = re.compile(r"annual[\s_-]*report|(?:^|[/_-])ar[_-]?(20\d{2})")
 
 
 def link_period(href: str, text: str = "") -> tuple[int, str] | None:
     """(year, quarter) named in a link, e.g. .../irdeck2026q4.pdf -> (2026, "Q4")."""
-    s = (urlparse(href).path + " " + text).lower()
+    s = (unquote_plus(urlparse(href).path) + " " + text).lower()
     for rx, gy, gq in PERIOD_PATTERNS:
         m = rx.search(s)
         if m:
@@ -112,14 +153,27 @@ def link_period(href: str, text: str = "") -> tuple[int, str] | None:
 
 
 def _pdf_anchors(html: str, base_url: str) -> list[tuple[str, str]]:
+    """(url, text) of every PDF link. Some sites (news.brp.com) link /static-files/<id> and only
+    name the file in the link's title: that name is then part of the text."""
     soup = BeautifulSoup(html, "html.parser")
     seen, out = set(), []
     for a in soup.find_all("a", href=True):
         href = urljoin(base_url, a["href"].strip())
-        if ".pdf" in href.lower() and href not in seen:
+        named = ".pdf" in href.lower()
+        if (named or a.get("type") == "application/pdf") and href not in seen:
             seen.add(href)
-            out.append((href, a.get_text(" ", strip=True)))
+            text = a.get_text(" ", strip=True)
+            out.append((href, text if named else f"{text} {a.get('title') or ''}".strip()))
     return out
+
+
+def _file_name(href: str, text: str) -> str:
+    """Local name of a PDF: from its URL, or from the link text when the URL has no file name."""
+    name = Path(urlparse(href).path).name
+    if not name.lower().endswith(".pdf") and text:
+        # "Press Release BRP_Q3FY27_Press_Release_Final.pdf" -> the link text keeps it unique
+        name = text if text.lower().endswith(".pdf") else f"{text}.pdf"
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name or "doc.pdf")[-120:]
 
 
 def find_period_links(html: str, base_url: str, fiscal: str | None, fiscal_year: int | None,
@@ -145,11 +199,12 @@ def find_period_links(html: str, base_url: str, fiscal: str | None, fiscal_year:
     years = (str(target[0]),)
     picked = []
     for p, href, text in tagged:
-        s = (href + " " + text).lower()
-        if any(b in s.replace(" ", "-") for b in BAD):
+        if _is_bad(href, text):
             continue
+        # The year must be in the file name or text: folders are often named by upload date.
+        named = (Path(urlparse(href).path).name + " " + text).lower()
         annual = (target[1] == "Q4" and p is None and ANNUAL.search(urlparse(href).path.lower() + " "
-                  + text.lower()) and str(target[0]) in s)
+                  + text.lower()) and str(target[0]) in named)
         if p == target or annual:
             picked.append((score_link(href, text, target[1], years), href))
     picked.sort(key=lambda r: -r[0])  # stable: equal scores keep page order
@@ -157,9 +212,11 @@ def find_period_links(html: str, base_url: str, fiscal: str | None, fiscal_year:
 
 
 def find_pdf_links(html: str, base_url: str, fiscal: str | None, day: dt.date) -> list[tuple[int, str]]:
-    """Fallback when no link names a period: rank links by keywords."""
+    """Fallback when no link names the period: rank the links that name none by keywords.
+    A link that does name one is another quarter's, or find_period_links would have taken it."""
     years = (str(day.year), str(day.year + 1), str(day.year)[2:], str(day.year + 1)[2:])
-    ranked = [(score_link(h, t, fiscal, years), h) for h, t in _pdf_anchors(html, base_url)]
+    ranked = [(score_link(h, t, fiscal, years), h) for h, t in _pdf_anchors(html, base_url)
+              if not link_period(h, t)]
     ranked.sort(reverse=True)
     return [r for r in ranked if r[0] >= 5]
 
@@ -173,9 +230,9 @@ def last_modified(url: str, ua: str = UA) -> dt.date | None:
         return None
 
 
-def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA) -> Path | None:
-    name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(urlparse(url).path).name or "doc.pdf")[-120:]
-    dest = dest_dir / name
+def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA, text: str = ""
+                 ) -> Path | None:
+    dest = dest_dir / _file_name(url, text)
     if dest.exists() and dest.read_bytes()[:5].startswith(b"%PDF"):  # from an earlier run
         return dest
     try:
@@ -211,21 +268,78 @@ def infer_period(event: EarningsEvent, pdf_urls: list[str]) -> tuple[str | None,
     return quarter, year or event.date.year
 
 
-def collect_documents(event: EarningsEvent, cfg, run_dir: Path
+def search_documents(event: EarningsEvent, cfg, run_dir: Path
+                     ) -> tuple[list[Path], str | None, list[str]]:
+    """Last resort: a Google search for the report's PDFs, on any site.
+
+    Each PDF is read by the LLM and only kept if it is this company's report for this quarter.
+    Returns (pdfs, page_they_were_on, their_urls).
+    """
+    dcfg, model = cfg.documents, cfg.llm.model
+    oldest = event.date - dt.timedelta(days=45)
+    period = f"{event.fiscal or 'latest'} {event.fiscal_year or ''}".strip()
+    found: dict[str, tuple[str, str]] = {}  # PDF -> (link text, page)
+    for url in llm.find_report_urls(model, event.name, event.ticker, period, str(event.date))[:8]:
+        if ".pdf" in urlparse(url).path.lower():
+            found.setdefault(url, ("", url))
+            continue
+        html = _get_html(url, False)
+        _, links = find_period_links(html, url, event.fiscal, event.fiscal_year, event.date)
+        links = links or [h for _, h in find_pdf_links(html, url, event.fiscal, event.date)]
+        texts = dict(_pdf_anchors(html, url))
+        for href in links[:4]:
+            found.setdefault(href, (texts.get(href, ""), url))
+    pdfs, urls, page = [], [], None
+    for href, (text, source_page) in list(found.items())[:8]:
+        if _is_bad(href, text) or (last_modified(href) or event.date) < oldest:
+            continue
+        unchecked = run_dir / "search"  # not in run_dir itself until checked
+        unchecked.mkdir(parents=True, exist_ok=True)
+        p = download_pdf(href, unchecked, min(dcfg.get("max_pdf_mb", 150), 40), UA, text)
+        if not p:
+            continue
+        try:
+            answer = llm.check_report_pdf(model, p.read_bytes(), event.name, event.ticker,
+                                          str(event.date))
+        except Exception as exc:  # noqa: BLE001 - not checked = not used
+            log.warning("Could not check %s: %s", href, exc)
+            answer = {}
+        if answer.get("match") is not True:
+            log.info("Search result is not the report of %s: %s", event.ticker, href)
+            p.unlink()
+            continue
+        name = p.name
+        if not link_period(name) and answer.get("quarter") in QUARTER_WORDS and answer.get("year"):
+            name = f"{answer['year']}_{answer['quarter']}_{name}"  # infer_period reads it
+        pdfs.append(p.replace(run_dir / name))
+        urls.append(href)
+        page = page or source_page
+    log.info("Google search: %d PDFs for %s", len(pdfs), event.ticker)
+    return pdfs, page, urls
+
+
+def collect_documents(event: EarningsEvent, cfg, run_dir: Path,
+                      attempts: tuple[str, ...] = ("configured", "discovered"),
                       ) -> tuple[list[Path], str | None, list[str]]:
     """Download every PDF of the report's period from the IR page.
 
+    Tries the saved page ("configured"), then one found with a Google search ("discovered"); a
+    discovered page that worked is saved in ir_sources.yaml for next quarter's report.
     Returns (downloaded_pdfs, ir_url_used, their_urls). PDFs already in `run_dir` from an
     earlier, interrupted run are not downloaded again.
     """
     dcfg = cfg.documents
     src_file = cfg.path(dcfg.ir_sources_file)
+    oldest = event.date - dt.timedelta(days=45)  # older documents are last quarter's
     sources = load_sources(src_file)
     source = sources.get(event.ticker) or {}
-    ir_url = source.get("ir_url")
+    saved = source_urls(source, event)
     tried = set()
 
-    for attempt in ("configured", "discovered"):
+    ir_url = None
+    for attempt, ir_url in [*(("configured", u) for u in saved), ("discovered", None)]:
+        if attempt not in attempts:
+            continue
         if attempt == "discovered":
             try:
                 ir_url = llm.discover_ir_page(cfg.llm.model, event.name, event.ticker)
@@ -246,17 +360,19 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path
             # The period (or its year) came from the page itself: if those documents are old,
             # this report's results are not posted yet and we would summarize the last one.
             changed = last_modified(links[0], ua)
-            if changed and changed < event.date - dt.timedelta(days=45):
+            if changed and changed < oldest:
                 log.warning("Newest documents on %s (%s %s) date from %s - results for %s not "
                             "posted yet?", ir_url, period[1], period[0], changed, event.date)
                 links = []
         if links:
             log.info("%d PDFs for %s %s on the IR page", len(links), period[1], period[0])
         else:
-            links = [h for _, h in find_pdf_links(html, ir_url, event.fiscal, event.date)]
+            links = [h for _, h in find_pdf_links(html, ir_url, event.fiscal, event.date)
+                     if (last_modified(h, ua) or event.date) >= oldest]
+        texts = dict(_pdf_anchors(html, ir_url))
         pdfs, urls = [], []
         for href in links:
-            p = download_pdf(href, run_dir, dcfg.get("max_pdf_mb", 150), ua)
+            p = download_pdf(href, run_dir, dcfg.get("max_pdf_mb", 150), ua, texts.get(href, ""))
             if p:
                 pdfs.append(p)
                 urls.append(href)
@@ -264,6 +380,6 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path
                 break
         if pdfs:
             if attempt == "discovered":
-                save_source(src_file, event.ticker, event.name, ir_url)
+                save_source(src_file, event.ticker, event.name, by_year(ir_url, event.date.year))
             return pdfs, ir_url, urls
-    return [], ir_url, []
+    return [], saved[0] if saved else ir_url, []

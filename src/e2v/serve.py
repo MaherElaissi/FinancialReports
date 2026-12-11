@@ -3,7 +3,8 @@
 `python -m e2v.pipeline dashboard` starts it on http://127.0.0.1:<port>/ (this computer only)
 and opens the browser. It serves the dashboard (rebuilt on each load) and data/logs/, nothing
 else from data/. POST /api/check runs the same checks as `python -m e2v.pipeline check`;
-POST /api/run starts the job in the background (scripts/run.ps1 -Session Manual).
+POST /api/run starts the job in the background (scripts/run.ps1 -Session Manual);
+POST /api/link saves the results page typed in a link alert to data/ir_sources.yaml.
 """
 from __future__ import annotations
 
@@ -17,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from . import check, dashboard
+from . import check, collector, dashboard
+from .report_status import DONE, FAILED, PENDING, SKIP, ReportStatus, ticker_of
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -48,6 +50,35 @@ def start_run() -> None:
          "-Session", "Manual"],
         cwd=RUN_SCRIPT.parents[1], creationflags=flags, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def update_link(cfg, key: str, url: str) -> str | None:
+    """Save the user's results page for a report's company; the next run uses it.
+    Returns what is wrong, or None when saved."""
+    url = url.strip()
+    parts = urlparse(url)
+    if (parts.scheme not in ("http", "https") or "." not in (parts.hostname or "")
+            or parts.username or len(url) > 1000 or any(c.isspace() for c in url)):
+        return "enter the full address of the page, starting with https://"
+    status = ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
+    row = status.get(key)
+    if not row:
+        return "this report is no longer in the list"
+    url = collector.by_year(url, dt.date.today().year)
+    ticker = ticker_of(row["symbol"])
+    collector.set_source(cfg.path(cfg.documents.ir_sources_file), ticker,
+                         row.get("company") or ticker, url)
+    for r in status.rows():  # every report of this company with an alert
+        if ticker_of(r.get("symbol") or "") != ticker or not r.get("link_alert"):
+            continue
+        fields = {"link_alert": "", "link_suggestion": "", "news_links": "", "searched_on": ""}
+        if r.get("stage") not in (DONE, SKIP):
+            fields["last_error"] = "waiting: link updated, the next run tries it"
+        if r.get("stage") == FAILED:
+            fields.update(stage=PENDING, attempts=0)
+        status.update(r["key"], **fields)
+    log.info("Saved %s as the results page of %s", url, ticker)
+    return None
 
 
 def make_handler(cfg):
@@ -85,8 +116,20 @@ def make_handler(cfg):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if self.headers.get(CHECK_HEADER) != "1" or path not in ("/api/check", "/api/run"):
+            if self.headers.get(CHECK_HEADER) != "1" or path not in ("/api/check", "/api/run",
+                                                                       "/api/link"):
                 return self._send(404, b"Not found", "text/plain")
+            if path == "/api/link":
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                    data = json.loads(self.rfile.read(min(size, 4096)))
+                    with lock:
+                        error = update_link(cfg, str(data["key"]), str(data["url"]))
+                except (ValueError, KeyError, TypeError):
+                    error = "bad request"
+                except OSError as exc:
+                    return self._json(500, {"error": f"could not save the link: {exc}"})
+                return self._json(400, {"error": error}) if error else self._json(200, {"saved": True})
             if path == "/api/run":
                 with lock:
                     job = running_job(cfg)

@@ -29,6 +29,8 @@ retry_margin_minutes: 5
 documents:
   ir_sources_file: data/ir_sources.yaml
   max_pdfs_per_company: 12     # every PDF of the report's quarter (release, report, slides, ...)
+  wait_for_pdfs_days: 14       # no PDFs found: the report waits (no video from news alone) and every
+                               # run looks again, until this many days after the report date
   max_pdf_mb: 150              # NotebookLM per-source limit is ~200MB
   extra_web_sources: 2
   exclude_domains:             # paywalled / unscrapable sources NotebookLM can't read

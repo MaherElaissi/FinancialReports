@@ -549,7 +549,7 @@ def test_ir_source_user_agent_and_render(tmp_path, monkeypatch):
         seen.update(page_ua=ua, render=render)
         return page
 
-    def fake_download(url, dest, max_mb, ua):
+    def fake_download(url, dest, max_mb, ua, text):
         seen.setdefault("downloads", []).append((url.rsplit("/", 1)[1], ua))
         p = dest / url.rsplit("/", 1)[1]
         p.write_bytes(b"%PDF-")
@@ -566,6 +566,157 @@ def test_ir_source_user_agent_and_render(tmp_path, monkeypatch):
     assert seen["downloads"] == [("Q426-EarningsRelease-en.pdf", "Mozilla/5.0")]  # no invitation
 
 
+# As on news.brp.com: the links are ids, only their title names the file and the quarter.
+BRP_HTML = """
+<a href="/events/event-details/brp-inc-fy27-third-quarter-results">Webcast</a>
+<a href="/static-files/fbb7" type="application/pdf" title="BRP_Q3FY27_Press_Release_Final.pdf">Press Release</a>
+<a href="/static-files/24e2" type="application/pdf" title="BRP_Q3FY27_MDA_Final.pdf">MD&amp;A</a>
+<a href="/static-files/876f" type="application/pdf" title="BRP - FY27Q3 Earnings Presentation vF.pdf">Webcast Presentation</a>
+<a href="/static-files/aacd" type="application/pdf" title="Q2FY27_BRP Press Release.pdf">Press Release</a>
+<a href="/system/files/2026/09/02/BRP%20-%20FY27Q2%20Earnings%20Presentation%20vF.pdf" type="application/pdf">Webcast Presentation</a>
+"""
+BRP_URL = "https://news.brp.com/investors/financial-documents/quarterly-results"
+
+
+def _brp(tmp_path, monkeypatch, sources: str, html: str, discovered=None):
+    """Collect BRP's documents with the IR page and PDF downloads faked."""
+    from e2v import collector, pipeline
+
+    cfg = _cfg(tmp_path)
+    src = tmp_path / "ir_sources.yaml"
+    src.write_text(sources, encoding="utf-8")
+    cfg["documents"] = {**cfg["documents"], "ir_sources_file": str(src)}
+
+    def fake_download(url, dest, max_mb, ua, text):
+        p = dest / collector._file_name(url, text)
+        p.write_bytes(b"%PDF-")
+        return p
+    monkeypatch.setattr(collector, "_get_html", lambda *a: html if a[0] == BRP_URL else "")
+    monkeypatch.setattr(collector, "download_pdf", fake_download)
+    monkeypatch.setattr(collector, "last_modified", lambda *a: None)
+    monkeypatch.setattr(collector.llm, "discover_ir_page", lambda *a: discovered)
+    event = pipeline.event_from_row({"key": "DOO|2026-12-03", "symbol": "DOO.TO",
+                                     "company": "BRP Inc.", "earnings_date": "2026-12-03"})
+    pdfs, url, urls = collector.collect_documents(event, cfg, tmp_path)
+    names = [p.name for p in pdfs]
+    return names, url, collector.infer_period(event, urls + names), collector.load_sources(src)
+
+
+def test_pdf_links_without_a_file_name_and_page_saved_for_next_quarter(tmp_path, monkeypatch):
+    names, url, period, saved = _brp(tmp_path, monkeypatch, "", BRP_HTML, discovered=BRP_URL)
+    assert len(set(names)) == 3 and all("Q3" in n and n.endswith(".pdf") for n in names)
+    assert url == BRP_URL and period == ("Q3", 2027)
+    assert saved["DOO"] == {"name": "BRP Inc.", "ir_url": BRP_URL, "verified": False}
+
+
+def test_configured_page_is_kept_when_it_gives_nothing(tmp_path, monkeypatch):
+    sources = f"DOO:\n  name: BRP Inc.\n  ir_url: {BRP_URL}\n  verified: true\n"
+    names, url, _, saved = _brp(tmp_path, monkeypatch, sources, "", discovered="https://x.com/ir")
+    assert names == [] and url == BRP_URL and saved["DOO"]["ir_url"] == BRP_URL
+
+
+def test_verified_page_is_not_replaced_by_a_discovered_one(tmp_path, monkeypatch):
+    sources = "DOO:\n  name: BRP\n  ir_url: https://brp.example/ir\n  verified: true\n"
+    names, url, _, saved = _brp(tmp_path, monkeypatch, sources, BRP_HTML, discovered=BRP_URL)
+    assert len(names) == 3 and url == BRP_URL
+    assert saved["DOO"]["ir_url"] == "https://brp.example/ir"
+
+
+def test_link_period_in_folders_and_plus_signs():
+    from e2v.collector import link_period
+
+    assert link_period("https://x.com/docs/2026/Q3/report-to-shareholders.pdf") == (2026, "Q3")
+    assert link_period("https://x.com/26Q4+-+EQB+Earnings+Presentation+vF.pdf") == (2026, "Q4")
+    assert link_period("https://x.com/EQB+Release+-+Q3+2026+SEDAR.pdf") == (2026, "Q3")
+    assert link_period("https://x.com/BB-08.31.2026-10Q.pdf", "Q2") is None
+
+
+def test_annual_report_year_is_not_the_upload_folder():
+    from e2v.collector import find_period_links
+
+    html = ('<a href="/files/2026-09/2016ANNUALREPORT.pdf">Annual report, March 31, 2016</a>'
+            '<a href="/files/2026-09/2026AnnualReport.pdf">Annual report</a>')
+    _, links = find_period_links(html, "https://x.com/", "Q4", 2026, dt.date(2026, 12, 10))
+    assert links == ["https://x.com/files/2026-09/2026AnnualReport.pdf"]
+
+
+def test_fallback_never_takes_another_quarter():
+    from e2v.collector import find_pdf_links
+
+    html = ('<a href="/MDA_2026_Q3.pdf">Q3 2026 results MD&A</a>'
+            '<a href="/MDA_2026_results.pdf">Annual MD&A</a>')
+    links = [h for _, h in find_pdf_links(html, "https://x.com/", "Q4", dt.date(2026, 12, 10))]
+    assert links == ["https://x.com/MDA_2026_results.pdf"]
+
+
+def test_year_placeholder_in_a_saved_page():
+    from e2v import pipeline
+    from e2v.collector import source_urls
+
+    event = pipeline.event_from_row({"key": "EQB|2027-02-25", "symbol": "EQB.TO", "company": "EQB",
+                                     "earnings_date": "2027-02-25"})
+    assert source_urls({"ir_url": "https://x.com/{year}"}, event) == [
+        "https://x.com/2027", "https://x.com/2026"]
+    assert source_urls({"ir_url": "https://x.com/ir"}, event) == ["https://x.com/ir"]
+    assert source_urls({}, event) == []
+
+
+def _no_pdfs(tmp_path, monkeypatch, day, **sel):
+    """A queue where RY's PDFs are nowhere and every other report has one."""
+    from e2v import pipeline
+    from e2v import videogen_notebooklm as vg
+
+    cfg, status = _synced(tmp_path, monkeypatch, day, **sel)
+    monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
+
+    def collect(event, cfg, run_dir, attempts):
+        if event.ticker == "RY":
+            return [], "https://rbc.com/ir", []
+        pdf = run_dir / "q4-2026.pdf"
+        pdf.write_bytes(b"%PDF-")
+        return [pdf], "https://x.com/ir", ["https://x.com/q4-2026.pdf"]
+    made, notes = [], []
+    monkeypatch.setattr(pipeline.collector, "collect_documents", collect)
+    monkeypatch.setattr(pipeline.collector, "search_documents", lambda *a: ([], None, []))
+    monkeypatch.setattr(pipeline.llm, "find_news_links", lambda *a: ["https://news.com/ry"])
+    monkeypatch.setattr(pipeline.notify, "notify", lambda m, title, msg: notes.append(title))
+    monkeypatch.setattr(vg, "generate_videos", lambda title, pdfs, *a, **k: made.append(
+        (title.split(" Q")[0], [p.name for p in pdfs])) or vg.VideoResult(notebook_id="nb"))
+    monkeypatch.setattr(pipeline, "upload_videos", lambda *a: ["uploaded"])
+    return pipeline, cfg, status, made, notes
+
+
+def test_report_without_pdfs_waits_and_frees_its_slot(tmp_path, monkeypatch):
+    pipeline, cfg, status, made, notes = _no_pdfs(tmp_path, monkeypatch, dt.date(2026, 12, 4),
+                                                  max_companies_per_run=1)
+    assert pipeline.cmd_run(cfg, _args()) == 0
+    row = status.get("RY|2026-12-03")
+    assert row["stage"] == "pending" and row["last_error"].startswith("waiting: no report PDFs")
+    assert (row.get("attempts") or "0") == "0"
+    assert len(made) == 1 and "Royal Bank" not in made[0][0]  # the next report got the slot
+    assert sum(n.startswith("Waiting for PDFs") for n in notes) == 1
+    pipeline.cmd_run(cfg, _args())
+    assert sum(n.startswith("Waiting for PDFs") for n in notes) == 1  # told only once
+
+
+def test_pdfs_saved_by_hand_are_used(tmp_path, monkeypatch):
+    pipeline, cfg, status, made, _ = _no_pdfs(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    run_dir = tmp_path / "runs" / "2026-12-03_RY"
+    run_dir.mkdir(parents=True)
+    (run_dir / "RY_Q4FY26_Report.pdf").write_bytes(b"%PDF-1.7")
+    (run_dir / "broken.pdf").write_bytes(b"<html>")
+    assert pipeline.cmd_run(cfg, _args(ticker="RY")) == 0
+    assert [pdfs for _, pdfs in made] == [["RY_Q4FY26_Report.pdf"]]
+    assert status.get("RY|2026-12-03")["stage"] == "done"
+
+
+def test_waiting_for_pdfs_ends(tmp_path, monkeypatch):
+    pipeline, cfg, status, made, notes = _no_pdfs(tmp_path, monkeypatch, dt.date(2026, 12, 4))
+    ok, outcome = pipeline._attempt(status.get("RY|2026-12-03"), cfg,
+                                    pipeline.State(tmp_path / "state.db"), status, False,
+                                    day=dt.date(2026, 12, 18))
+    assert not ok and outcome.startswith("gave up") and made == []
+    assert status.get("RY|2026-12-03")["stage"] == "failed" and notes == ["FAILED: Royal Bank of Canada"]
 def test_state_upsert_only_sets_known_columns(tmp_path):
     import pytest
     from e2v.state import State
@@ -575,3 +726,4 @@ def test_state_upsert_only_sets_known_columns(tmp_path):
     assert state.get("RY|2026-12-03")["notebook_id"] == "nb1"
     with pytest.raises(ValueError):
         state.upsert("RY|2026-12-03", **{"notebook_id=1; DROP TABLE runs; --": "x"})
+
