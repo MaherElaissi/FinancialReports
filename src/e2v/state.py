@@ -25,6 +25,8 @@ class State:
             self.db.execute("ALTER TABLE runs ADD COLUMN tasks TEXT DEFAULT '{}'")
         if "thumbnails" not in cols:  # {explainer|short: thumbnail file set on YouTube}
             self.db.execute("ALTER TABLE runs ADD COLUMN thumbnails TEXT DEFAULT '{}'")
+        if "playlist" not in cols:  # {explainer|short: "added" | "failed"}
+            self.db.execute("ALTER TABLE runs ADD COLUMN playlist TEXT DEFAULT '{}'")
         if "generation_day" not in cols:  # day the report last started NotebookLM videos
             self.db.execute("ALTER TABLE runs ADD COLUMN generation_day TEXT")
         # Columns upsert() may set: names in SQL can't be passed as parameters, so only
@@ -46,11 +48,12 @@ class State:
         cur = self.db.execute("SELECT * FROM runs WHERE key=?", (key,))
         row = cur.fetchone()
         if not row:
-            return {"uploads": {}, "tasks": {}, "thumbnails": {}}
+            return {"uploads": {}, "tasks": {}, "thumbnails": {}, "playlist": {}}
         d = dict(zip([c[0] for c in cur.description], row))
         d["uploads"] = json.loads(d.get("uploads") or "{}")
         d["tasks"] = json.loads(d.get("tasks") or "{}")
         d["thumbnails"] = json.loads(d.get("thumbnails") or "{}")
+        d["playlist"] = json.loads(d.get("playlist") or "{}")
         return d
 
     def generated_on(self, day) -> set[str]:
@@ -91,7 +94,7 @@ class State:
         return out
 
     def upsert(self, key: str, **fields) -> None:
-        for name in ("uploads", "tasks", "thumbnails"):
+        for name in ("uploads", "tasks", "thumbnails", "playlist"):
             if name in fields:
                 fields[name] = json.dumps(fields[name])
         unknown = set(fields) - self._columns

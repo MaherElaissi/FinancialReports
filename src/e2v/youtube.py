@@ -93,12 +93,21 @@ def upload_video(service, path: Path, meta: dict, ycfg) -> str:
             time.sleep(sleep)
     video_id = response["id"]
     log.info("Uploaded %s -> https://youtu.be/%s", path.name, video_id)
-
-    if ycfg.get("playlist_id"):
-        service.playlistItems().insert(part="snippet", body={"snippet": {
-            "playlistId": ycfg["playlist_id"],
-            "resourceId": {"kind": "youtube#video", "videoId": video_id}}}).execute()
     return video_id
+
+
+def add_to_playlist(service, playlist_id: str, video_id: str) -> bool:
+    """Add the video to the playlist unless it is in it already. True if it was added."""
+    found = service.playlistItems().list(part="id", playlistId=playlist_id, videoId=video_id,
+                                         maxResults=1).execute().get("items", [])
+    if found:
+        log.info("%s is already in playlist %s", video_id, playlist_id)
+        return False
+    service.playlistItems().insert(part="snippet", body={"snippet": {
+        "playlistId": playlist_id,
+        "resourceId": {"kind": "youtube#video", "videoId": video_id}}}).execute()
+    log.info("Added %s to playlist %s", video_id, playlist_id)
+    return True
 
 
 def set_thumbnail(service, video_id: str, path: Path) -> None:

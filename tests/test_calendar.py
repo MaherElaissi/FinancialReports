@@ -45,6 +45,7 @@ def _cfg(tmp_path, **sel):
                       "status_file": str(tmp_path / "status.csv")}
     cfg["notify"] = {"method": "none"}
     cfg["video"] = {**cfg["video"], "max_usage_percent": None}  # no live NotebookLM call
+    cfg["youtube"] = {**cfg["youtube"], "playlist_id": ""}  # no live YouTube call
     return cfg
 
 
