@@ -11,7 +11,7 @@ llm.py           Gemini + Google Search grounding: news links, IR discovery, JSO
 videogen_notebooklm.py  notebook -> sources -> facts -> EXPLAINER + SHORT videos -> MP4
 video_tools.py   ffmpeg: make the Short vertical if needed
 metadata.py      YouTube title / description / tags from youtube.*_template in config.yaml (+ sources, disclaimer, #Shorts)
-youtube.py       resumable upload, AI-content flag, optional playlist, custom thumbnail
+youtube.py       resumable upload, AI-content flag, playlist, custom thumbnail
 thumbnail.py     thumbnail: company + ticker + headline number (Gemini picks it, Pillow draws it)
 notify.py        ntfy / Telegram / email
 state.py         SQLite copy of notebook / video task / YouTube IDs, so nothing is created or uploaded twice
@@ -144,6 +144,8 @@ Each run first **syncs** the calendars: every qualifying report from the start o
 - `python -m e2v.pipeline sync` only updates the CSV and prints what the next run would do.
 
 ### Thumbnails
+
+**Playlist:** each uploaded explainer is added to `youtube.playlist_id` (*Financial Report for TSX Companies*). `youtube.playlist_videos` says which kinds go in (`[explainer]`; add `short` for the Shorts too). A video already in the playlist is not added again. If adding fails, the video stays up and every later run tries again. Set `playlist_id: ""` to turn it off.
 
 After each upload the job sets a custom thumbnail on the video: the company name, the TSX ticker, the period and the report's headline number (for example `$4.13 ADJUSTED EPS +7.3% YoY`). `llm.model` picks that number from `facts.md`. `youtube.thumbnail.image_model` paints a background without any text, and Pillow draws the text, so names and figures are always spelled exactly right. The explainer gets a 1280x720 thumbnail and the Short a 720x1280 one. The files are saved in the run folder (`thumbnail.json`, `*_thumbnail_bg.png`, `*_thumbnail.jpg`).
 

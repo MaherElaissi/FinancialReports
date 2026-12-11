@@ -489,8 +489,9 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
             for f, p in videos.items()]
     svc = None
     thumbs = state.get(key)["thumbnails"] if thumbnails_on(cfg) else None
+    retry_playlist = {k for k, v in state.get(key)["playlist"].items() if v == "failed"}
     if not dry_run and any(kind not in uploads or (thumbs is not None and kind not in thumbs)
-                           for kind, _ in plan):
+                           or kind in retry_playlist for kind, _ in plan):
         svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
                                   cfg.path(cfg.youtube.token_file))
         youtube.check_channel(svc, cfg.youtube)
@@ -510,6 +511,9 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
                 status.update(key, **{f"youtube_{kind}": "failed"})
                 raise
             state.upsert(key, uploads=uploads)
+            retry_playlist.add(kind)  # just uploaded: goes in the playlist too
+        if kind in retry_playlist:
+            add_to_playlist(cfg, svc, state, key, kind, uploads[kind])
         url = (f"https://youtube.com/shorts/{uploads[kind]}" if kind == "short"
                else f"https://youtu.be/{uploads[kind]}")
         status.update(key, **{f"youtube_{kind}": url})
@@ -522,6 +526,49 @@ def upload_videos(event, key: str, videos: dict, uploads: dict, sources: list[st
                 log.warning("%s: thumbnails are left for a later run", exc)
                 thumbs = None
     return lines
+
+
+def playlist_kinds(cfg) -> set[str]:
+    """Kinds of video (explainer / short) that go in youtube.playlist_id; none without one."""
+    if not cfg.youtube.get("playlist_id"):
+        return set()
+    return {k.lower() for k in cfg.youtube.get("playlist_videos", ["explainer"])}
+
+
+def add_to_playlist(cfg, svc, state: State, key: str, kind: str, video_id: str) -> bool:
+    """Put an uploaded video in the playlist. A failure is logged, not raised: the video is up,
+    and every later run tries again (catch_up_playlist)."""
+    if kind not in playlist_kinds(cfg):
+        return True
+    done = state.get(key)["playlist"]
+    try:
+        youtube.add_to_playlist(svc, cfg.youtube.playlist_id, video_id)
+        done[kind] = "added"
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Adding %s %s to the playlist failed: %s", key, kind, exc)
+        done[kind] = "failed"
+    state.upsert(key, playlist=done)
+    return done[kind] == "added"
+
+
+def catch_up_playlist(cfg, state: State, status: ReportStatus, job: "Job", svc=None) -> int:
+    """Add the videos an earlier run could not put in the playlist. Returns how many failed."""
+    todo = [(row["key"], kind, known_uploads(row, state).get(kind))
+            for row in status.rows()
+            for kind, v in state.get(row["key"])["playlist"].items() if v == "failed"]
+    todo = [t for t in todo if t[2]]
+    if not todo:
+        return 0
+    if svc is None:
+        svc = youtube.get_service(cfg.path(cfg.youtube.client_secrets),
+                                  cfg.path(cfg.youtube.token_file))
+        youtube.check_channel(svc, cfg.youtube)
+    failed = 0
+    for key, kind, video_id in todo:
+        ok = add_to_playlist(cfg, svc, state, key, kind, video_id)
+        failed += not ok
+        job.note(key, f"{kind} added to the playlist" if ok else f"error: {kind} not added to the playlist")
+    return failed
 
 
 def thumbnails_on(cfg) -> bool:
@@ -813,11 +860,15 @@ def _run(cfg, args, job: Job) -> int:
 
 
 def _catch_up(cfg, state: State, status: ReportStatus, job: Job) -> None:
-    """Thumbnails never fail a run: the videos are up, and the next run tries again."""
+    """Thumbnails and playlists never fail a run: the videos are up, and the next run tries again."""
     try:
         catch_up_thumbnails(cfg, state, status, job)
     except Exception as exc:  # noqa: BLE001
         log.warning("Thumbnail catch-up failed: %s", exc)
+    try:
+        catch_up_playlist(cfg, state, status, job)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Playlist catch-up failed: %s", exc)
 
 
 def schedule_after_reset(cfg, day: dt.date, now, state: State, status: ReportStatus,
