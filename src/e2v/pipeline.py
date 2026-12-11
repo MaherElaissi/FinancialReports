@@ -148,6 +148,12 @@ def new_videos(cfg, row: dict, state: State) -> list[str]:
     return [f for f in missing_videos(cfg, row, state) if f not in tasks]
 
 
+def finishable(cfg, row: dict, state: State) -> list[str]:
+    """Formats not on YouTube yet that need no new video: already made, or already started."""
+    uploads, new = known_uploads(row, state), new_videos(cfg, row, state)
+    return [f for f in cfg.video.formats if KINDS[f] not in uploads and f not in new]
+
+
 def needs_notebooklm(cfg, row: dict, state: State) -> bool:
     """The row's next step talks to NotebookLM (start videos, or wait for / download them)."""
     return bool(new_videos(cfg, row, state)) or (row.get("stage") or PENDING) == NOTEBOOK
@@ -180,13 +186,14 @@ def signed_out_blocker(cfg, job: "Job | None" = None) -> str | None:
     return reason
 
 
-def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
+def quota_blocker(cfg, key: str, day: dt.date, state: State, formats: list[str]) -> str | None:
     """Why a report may not start new videos now, or None when it may.
 
     - at most selection.max_companies_per_day reports per day (a report started earlier
       today and resumed now does not count twice);
     - NotebookLM's five-hour usage must be under video.max_usage_percent, so both videos
-      of the report fit in what is left.
+      of the report fit in what is left. When only some `formats` are still missing, they
+      just have to fit, by NotebookLM's own cost estimate.
     """
     per_day = int(cfg.selection.get("max_companies_per_day", 2))
     started = state.generated_on(day) - {key}
@@ -198,14 +205,18 @@ def quota_blocker(cfg, key: str, day: dt.date, state: State) -> str | None:
     from .videogen_notebooklm import get_usage  # lazy: heavy import
 
     try:
-        usage = get_usage(cfg.video)
+        usage = get_usage(cfg.video, formats)
     except Exception as exc:  # noqa: BLE001 - NotebookLM itself still refuses when out of quota
         log.warning("Could not read NotebookLM usage, continuing without the check: %s", exc)
         return None
     log.info("NotebookLM usage: %.0f%% of the five-hour limit (resets %s), %.0f%% weekly; "
              "the videos cost about %.0f%%", usage.used_percent, f"{usage.resets_at:%H:%M}",
              usage.weekly_used_percent, usage.video_cost_percent)
-    if usage.used_percent >= float(limit):
+    if len(formats) < len(cfg.video.formats) and usage.video_cost_percent:
+        if usage.used_percent + usage.video_cost_percent > 100:
+            return (f"NotebookLM usage is {usage.used_percent:.0f}% and the missing video needs "
+                    f"about {usage.video_cost_percent:.0f}%, resets {usage.resets_at:%a %H:%M}")
+    elif usage.used_percent >= float(limit):
         return (f"NotebookLM usage is {usage.used_percent:.0f}% (must be under {limit}%), "
                 f"resets {usage.resets_at:%a %H:%M}")
     if not usage.sufficient:
@@ -338,6 +349,10 @@ def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportSt
     return pdfs, page, urls
 
 
+class VideosWaiting(Exception):
+    """What could be finished is uploaded; the report's other video waits for quota."""
+
+
 class NoPdfsYet(Exception):
     """The report's PDFs are not available: it waits, no video is made from news alone."""
 
@@ -391,9 +406,13 @@ def _docs_without_collecting(event: EarningsEvent, cfg, run_dir: Path) -> dict:
 
 
 def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-                   allow_generate: bool = True, day: dt.date | None = None) -> str | None:
+                   allow_generate: bool = True, day: dt.date | None = None,
+                   hold: str | None = None) -> str | None:
     """Take one report from wherever it stopped to uploaded. Returns a summary, or None if
-    there was nothing left to do."""
+    there was nothing left to do.
+
+    `hold` is why no new video may be started now: only videos already made or started are
+    finished and uploaded, then VideosWaiting is raised."""
     key, event = row["key"], event_from_row(row)
     run_dir = _run_dir(cfg, event)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -403,6 +422,9 @@ def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: 
         return None
     status.update(key, last_error="")
     missing = missing_videos(cfg, row, state)
+    if hold:
+        new = new_videos(cfg, row, state)
+        missing = [f for f in missing if f not in new]
     if missing and not allow_generate:
         raise RuntimeError(f"No {', '.join(KINDS[f] for f in missing)}.mp4 in {run_dir}")
 
@@ -449,6 +471,9 @@ def process_report(row: dict, cfg, state: State, status: ReportStatus, dry_run: 
                           status, dry_run)
     if errors:  # the videos that did finish are uploaded; the rest is retried next run
         raise RuntimeError("; ".join(errors))
+    if hold:
+        status.update(key, stage=NOTEBOOK)
+        raise VideosWaiting(hold, "\n\n".join(lines))
     status.update(key, stage=READY if dry_run else DONE)
     notebook = f"Notebook: https://notebooklm.google.com/notebook/{notebook_id}" if notebook_id else ""
     return f"{event.name} ({event.ticker}) {period}\n{notebook}\n\n" + "\n\n".join(lines)
@@ -533,13 +558,14 @@ def set_thumbnail(cfg, svc, state: State, key: str, event, kind: str, video_id: 
 # ---------------------------------------------------------------- commands
 
 def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
-             allow_generate: bool = True, day: dt.date | None = None) -> tuple[bool, str]:
+             allow_generate: bool = True, day: dt.date | None = None,
+             hold: str | None = None) -> tuple[bool, str]:
     """Process one row, recording failures in the CSV. Returns (success, what happened)."""
     key = row["key"]
     name = row.get("company") or key
     log.info("Processing %s (stage: %s)", key, row.get("stage") or PENDING)
     try:
-        summary = process_report(row, cfg, state, status, dry_run, allow_generate, day)
+        summary = process_report(row, cfg, state, status, dry_run, allow_generate, day, hold)
         if summary:
             status.update(key, attempts=0)
             _notify(cfg, f"{'[dry-run] ' if dry_run else ''}Published: {name} "
@@ -548,6 +574,14 @@ def _attempt(row: dict, cfg, state: State, status: ReportStatus, dry_run: bool,
             return True, ("videos ready: dry run, not uploaded" if dry_run
                           else "published: " + " ".join(summary.split("\n")[-1:]))
         return True, "already done: nothing left to do"
+    except VideosWaiting as exc:
+        reason, uploaded = exc.args
+        log.info("The rest of %s is left for a later run: %s", key, reason)
+        status.update(key, attempts=0, last_error=f"waiting: {reason}"[:500])
+        if not dry_run:
+            _notify(cfg, f"Partly published: {name}",
+                    f"{uploaded}\n\nThe other video waits: {reason}")
+        return True, f"waiting: the finished video is uploaded, the other one waits: {reason}"
     except NoPdfsYet as exc:
         return _wait_for_pdfs(row, cfg, status, dry_run, day or _today(cfg), exc)
     except Exception as exc:  # noqa: BLE001
@@ -734,6 +768,8 @@ def _run(cfg, args, job: Job) -> int:
         return 0
     budget = int(cfg.selection.get("max_companies_per_run", 2))
     failures, blocked = 0, None
+    # Half-finished reports first: they need the least to be published.
+    rows.sort(key=lambda r: not 0 < len(new_videos(cfg, r, state)) < len(cfg.video.formats))
     signed_out = None  # checked once, before the first report that needs NotebookLM
     for row in rows:
         if needs_notebooklm(cfg, row, state):
@@ -746,21 +782,25 @@ def _run(cfg, args, job: Job) -> int:
                 continue
         # Uploading finished videos, or waiting for videos already generating, is free.
         # Starting videos uses the NotebookLM quota: check the limits first.
-        starts_videos = bool(new_videos(cfg, row, state))
+        new, hold = new_videos(cfg, row, state), None
+        starts_videos = bool(new)
         if starts_videos:
             if budget <= 0:
-                log.info("Leaving %s for a later run (max_companies_per_run reached)", row["key"])
-                job.note(row["key"], "waiting: max_companies_per_run reached")
-                continue
-            reason = blocked or quota_blocker(cfg, row["key"], day, state)
-            if reason:
-                blocked = reason  # still true for the rest of this run
+                reason = "max_companies_per_run reached"
+            elif len(new) < len(cfg.video.formats):  # needs less quota than a whole report
+                reason = quota_blocker(cfg, row["key"], day, state, new)
+            else:  # once blocked, still true for the rest of this run
+                reason = blocked = blocked or quota_blocker(cfg, row["key"], day, state, new)
+            if reason and finishable(cfg, row, state):
+                hold, starts_videos = reason, False  # publish the video that is there
+            elif reason:
                 log.info("Leaving %s for a later run: %s", row["key"], reason)
                 status.update(row["key"], last_error=f"waiting: {reason}")
                 job.note(row["key"], f"waiting: {reason}")
                 continue
-            budget -= 1
-        ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day)
+            else:
+                budget -= 1
+        ok, outcome = _attempt(row, cfg, state, status, args.dry_run, day=day, hold=hold)
         job.note(row["key"], outcome)
         failures += not ok
         if starts_videos and outcome.startswith("waiting"):
