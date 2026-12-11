@@ -84,7 +84,7 @@ def test_report_failing_before_videos_does_not_use_a_daily_slot(tmp_path, monkey
     monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
     done = []
 
-    def fake_process(row, cfg, state, status, dry_run, allow_generate, day):
+    def fake_process(row, cfg, state, status, dry_run, allow_generate, day, hold):
         done.append(row["key"])
         if row["key"].startswith("RY|"):
             raise RuntimeError("No documents or news found")  # never reached NotebookLM

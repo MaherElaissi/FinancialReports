@@ -286,12 +286,12 @@ def test_notebooklm_limits(tmp_path, monkeypatch):
     cfg["video"]["max_usage_percent"] = 30
     monkeypatch.setattr(pipeline, "sync_calendar", lambda cfg, day, status: [])
     usage = {"used": 10.0}
-    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg, formats=None: vg.Usage(
         used_percent=usage["used"], weekly_used_percent=5, resets_at=dt.datetime(2026, 12, 4, 15, 0),
         video_cost_percent=73, sufficient=True))
     done = []
 
-    def fake_process(row, cfg, state, status, dry_run, allow_generate, day):
+    def fake_process(row, cfg, state, status, dry_run, allow_generate, day, hold):
         done.append(row["key"])
         state.upsert(row["key"], generation_day=str(day))  # NotebookLM started its videos
     monkeypatch.setattr(pipeline, "process_report", fake_process)
@@ -485,7 +485,7 @@ def test_retry_is_scheduled_when_usage_resets(tmp_path, monkeypatch):
     state = pipeline.State(tmp_path / "state.db")
     job = pipeline.Job(cfg, state, "run")
     usage = {"used": 53.0}
-    monkeypatch.setattr(vg, "get_usage", lambda vcfg: vg.Usage(
+    monkeypatch.setattr(vg, "get_usage", lambda vcfg, formats=None: vg.Usage(
         used_percent=usage["used"], weekly_used_percent=3, resets_at=dt.datetime(2026, 12, 4, 13, 9),
         video_cost_percent=73, sufficient=True))
     scheduled = []

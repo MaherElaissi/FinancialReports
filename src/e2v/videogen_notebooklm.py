@@ -31,6 +31,7 @@ class VideoResult:
     errors: list[str] = field(default_factory=list)          # formats that did not finish
 
 
+RETRY_WAITS = (20, 60)   # seconds before asking again for a video NotebookLM's server failed on
 SHORT_MAX_SECONDS = 180  # YouTube Shorts are at most 3 minutes; explainers run 5-10
 
 
@@ -100,14 +101,15 @@ async def _add_sources(client, nb_id: str, pdfs: list[Path], urls: list[str], on
 
 
 async def _adopt_existing(client, nb_id: str, missing: list[str], tasks: dict[str, str],
-                          on_save) -> None:
+                          on_save) -> bool:
     """Give each missing format a video the notebook already has: a finished one of the right
-    length first, otherwise one still being generated. Updates `tasks` in place."""
+    length first, otherwise one still being generated. Updates `tasks` in place.
+    False when the notebook's videos could not be listed."""
     try:
         videos = await client.artifacts.list_video(nb_id)
     except Exception as exc:  # noqa: BLE001 - can't look: generate as before
         log.warning("Could not list the notebook's videos: %s", exc)
-        return
+        return False
     free = [v for v in videos if v.id not in tasks.values() and not v.is_failed]
     done = [v for v in free if v.is_completed]
     running = [v for v in free if not v.is_completed]
@@ -124,6 +126,30 @@ async def _adopt_existing(client, nb_id: str, missing: list[str], tasks: dict[st
                  "of generating another", fmt, match.title, match.status_str)
     if adopted:
         on_save(tasks=tasks)
+    return True
+
+
+async def _request_video(client, nb_id: str, fmt: str, tasks: dict[str, str], on_save, **options):
+    """Ask NotebookLM for a video, again after RETRY_WAITS when its server or the network fails.
+
+    A failed request may still have started the video, so the notebook is checked before asking
+    again: returns None when the video turned up there (it is then in `tasks`). When the
+    notebook can't be checked the error is raised, rather than risking a second video.
+    """
+    from notebooklm.exceptions import NetworkError, ServerError
+
+    for wait in (*RETRY_WAITS, None):
+        try:
+            return await client.artifacts.generate_video(nb_id, **options)
+        except (ServerError, NetworkError) as exc:
+            if wait is None:
+                raise
+            log.warning("Starting the %s video failed (%s): trying again in %d s", fmt, exc, wait)
+            await asyncio.sleep(wait)
+            if not await _adopt_existing(client, nb_id, [fmt], tasks, on_save):
+                raise
+            if fmt in tasks:
+                return None
 
 
 async def _match_lengths(client, nb_id: str, waiting: dict[str, str], finals, tasks, on_save
@@ -200,9 +226,19 @@ async def _generate(title: str, pdfs: list[Path], urls: list[str], prompt: str, 
             if fmt in tasks:
                 continue
             col = f"{fmt.lower()}_status"
-            status = await client.artifacts.generate_video(
-                nb_id, instructions=prompt, video_format=VideoFormat[fmt],
-                video_style=VideoStyle[style], language=language)
+            try:
+                status = await _request_video(
+                    client, nb_id, fmt, tasks, on_save, instructions=prompt,
+                    video_format=VideoFormat[fmt], video_style=VideoStyle[style],
+                    language=language)
+            except Exception as exc:  # noqa: BLE001
+                result.errors.append(f"{fmt} video could not be started: {exc}")
+                on_status(**{col: f"failed: {exc}"})
+                continue
+            if status is None:  # the request failed but the video was started
+                on_started(fmt)
+                on_status(**{col: "generating"})
+                continue
             if status.is_failed or status.is_rate_limited:
                 result.errors.append(
                     f"NotebookLM refused {fmt} generation (quota/rate limit?): {status.error}")
