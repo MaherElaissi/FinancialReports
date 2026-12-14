@@ -16,3 +16,13 @@ def _no_task_scheduler(monkeypatch):
     from e2v import scheduler
 
     monkeypatch.setattr(scheduler, "task_runs", lambda max_age=60: [])
+
+
+@pytest.fixture(autouse=True)
+def _no_fallback_searches(monkeypatch):
+    """EDGAR and press release searches find nothing, and never go online, unless a test says so."""
+    from e2v import collector
+
+    monkeypatch.delenv("SEC_CONTACT_EMAIL", raising=False)
+    monkeypatch.setattr(collector, "edgar_documents", lambda *a: ([], None, []))
+    monkeypatch.setattr(collector, "press_release", lambda *a: ([], None, []))

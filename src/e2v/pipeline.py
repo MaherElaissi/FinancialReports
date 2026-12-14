@@ -321,20 +321,30 @@ def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportSt
     """The saved page gave nothing: look for the report with Google, and alert the user that
     the link needs an update. Returns what collect_documents does."""
     pdfs, page, urls = collector.collect_documents(event, cfg, run_dir, ("discovered",))
-    if not pdfs:
+    searches = [("with a Google search", collector.search_documents),
+                ("on SEC EDGAR", collector.edgar_documents)]
+    # The full report is often posted after the release: give it some time first.
+    if (_today(cfg) - event.date).days >= cfg.documents.get("press_release_after_days", 2):
+        searches.append(("as a press release only", collector.press_release))
+    where = "with a Google search"
+    for how, search in searches:
+        if pdfs:
+            break
         try:
-            pdfs, page, urls = collector.search_documents(event, cfg, run_dir)
+            pdfs, page, urls = search(event, cfg, run_dir)
+            where = how
         except Exception as exc:  # noqa: BLE001
-            log.warning("Report search failed: %s", exc)
+            log.warning("Looking for the report %s failed: %s", how, exc)
     problem = ("The saved link gave no PDFs for this report (not posted yet, moved, or the site "
                "blocks the job)." if saved_page else "No results page is saved for this company.")
     source = collector.load_sources(cfg.path(cfg.documents.ir_sources_file)).get(event.ticker) or {}
     if pdfs and page in collector.source_urls(source, event):
         status.update(key, link_alert="", link_suggestion="", news_links="")  # saved just now
     elif pdfs:
-        found = f"{problem} {len(pdfs)} PDF(s) were found with a Google search and used."
+        found = f"{problem} {len(pdfs)} document(s) were found {where} and used."
         status.update(key, link_alert=found, news_links="",
-                      link_suggestion="" if ".pdf" in page.lower() else page)
+                      link_suggestion=page if where == "with a Google search"
+                      and ".pdf" not in page.lower() else "")
         _notify(cfg, f"Update the link: {event.name}",
                       f"{found}\n{page}\n\nUpdate the link for the next report: {DASHBOARD_URL}")
     else:
@@ -344,7 +354,7 @@ def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportSt
                                        str(event.date), 3, [])
         except Exception as exc:  # noqa: BLE001
             log.warning("News search failed: %s", exc)
-        status.update(key, link_alert=f"{problem} A Google search found no PDFs either.",
+        status.update(key, link_alert=f"{problem} No other search found it either.",
                       link_suggestion="", news_links=" | ".join(news), searched_on=_today(cfg))
     return pdfs, page, urls
 
@@ -361,7 +371,7 @@ def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: Repor
     """Download the PDFs and find news links once; later runs read them from sources.json.
 
     PDFs come from the saved results page, else from the run folder (saved there by hand), else,
-    once a day, from a Google search. If the saved page didn't give them, the row gets a
+    once a day, from a Google search, SEC EDGAR or the press release. If the saved page didn't give them, the row gets a
     link alert for the dashboard. Without any PDF raises NoPdfsYet."""
     path = run_dir / "sources.json"
     if path.exists():
