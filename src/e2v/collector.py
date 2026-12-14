@@ -12,7 +12,7 @@ import requests
 import yaml
 from bs4 import BeautifulSoup
 
-from . import llm
+from . import edgar, llm, sites
 from .calendar_te import UA, EarningsEvent
 
 log = logging.getLogger(__name__)
@@ -77,9 +77,12 @@ def _get_html(url: str, playwright_fallback: bool, ua: str = UA, render: bool = 
     """The IR page's HTML. `render` (ir_sources.yaml) skips the plain GET for pages that only
     list their documents after JavaScript runs; `ua` is that site's User-Agent."""
     html = ""
+    if sites.off_limits(url):
+        log.info("Skipped, the site forbids automated access: %s", url)
+        return html
     if not render:
         try:
-            r = requests.get(url, headers={"User-Agent": ua}, timeout=30)
+            r = sites.get(url, headers={"User-Agent": ua}, timeout=30)
             r.raise_for_status()
             html = r.text
         except requests.RequestException as exc:
@@ -223,7 +226,7 @@ def find_pdf_links(html: str, base_url: str, fiscal: str | None, day: dt.date) -
 
 def last_modified(url: str, ua: str = UA) -> dt.date | None:
     try:
-        r = requests.head(url, headers={"User-Agent": ua}, timeout=30, allow_redirects=True)
+        r = sites.head(url, headers={"User-Agent": ua}, timeout=30, allow_redirects=True)
         lm = r.headers.get("Last-Modified")
         return email.utils.parsedate_to_datetime(lm).date() if lm else None
     except Exception:  # noqa: BLE001
@@ -236,7 +239,7 @@ def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA, text: str 
     if dest.exists() and dest.read_bytes()[:5].startswith(b"%PDF"):  # from an earlier run
         return dest
     try:
-        with requests.get(url, headers={"User-Agent": ua}, timeout=120, stream=True) as r:
+        with sites.get(url, headers={"User-Agent": ua}, timeout=120, stream=True) as r:
             r.raise_for_status()
             size = 0
             with open(dest, "wb") as fh:
@@ -254,6 +257,27 @@ def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA, text: str 
         return None
 
 
+def html_to_pdf(html: str, dest: Path) -> Path:
+    """Print a report that is only published as a web page. Scripts don't run and nothing is
+    loaded from the web: only the text and tables count."""
+    from playwright.sync_api import sync_playwright
+
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "link", "noscript", "iframe", "nav", "footer", "form",
+                     "img", "svg"]):
+        tag.decompose()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_context(java_script_enabled=False).new_page()
+            page.route("**/*", lambda route: route.abort())
+            page.set_content(str(soup), wait_until="domcontentloaded", timeout=60_000)
+            page.pdf(path=str(dest), format="Letter", scale=0.8)
+        finally:
+            browser.close()
+    return dest
+
+
 def infer_period(event: EarningsEvent, pdf_urls: list[str]) -> tuple[str | None, int]:
     """Fiscal quarter and year of the report, e.g. ("Q4", 2026).
 
@@ -268,6 +292,77 @@ def infer_period(event: EarningsEvent, pdf_urls: list[str]) -> tuple[str | None,
     return quarter, year or event.date.year
 
 
+def _keep_if_report(p: Path, url: str, event: EarningsEvent, cfg, run_dir: Path) -> Path | None:
+    """Move a document into `run_dir` if the LLM confirms it is this report, else delete it."""
+    try:
+        answer = llm.check_report_pdf(cfg.llm.model, p.read_bytes(), event.name, event.ticker,
+                                      str(event.date))
+    except Exception as exc:  # noqa: BLE001 - not checked = not used
+        log.warning("Could not check %s: %s", url, exc)
+        answer = {}
+    if answer.get("match") is not True:
+        log.info("Search result is not the report of %s: %s", event.ticker, url)
+        p.unlink()
+        return None
+    name = p.name
+    if not link_period(name) and answer.get("quarter") in QUARTER_WORDS and answer.get("year"):
+        name = f"{answer['year']}_{answer['quarter']}_{name}"  # infer_period reads it
+    return p.replace(run_dir / name)
+
+
+def _unchecked(run_dir: Path) -> Path:
+    """Where documents wait to be checked: hand-saved PDFs are picked up from run_dir itself."""
+    folder = run_dir / "search"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def edgar_documents(event: EarningsEvent, cfg, run_dir: Path
+                    ) -> tuple[list[Path], str | None, list[str]]:
+    """The report as filed with the SEC, for companies also listed in the US. EDGAR has web
+    pages, so they are printed to PDF. Returns what search_documents does."""
+    pdfs, urls, page = [], [], None
+    for url, html, filing in edgar.find_documents(event):
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", "_".join(Path(urlparse(url).path).parts[-2:]))
+        p = html_to_pdf(html, _unchecked(run_dir) / f"EDGAR_{Path(name).stem}.pdf")
+        p = _keep_if_report(p, url, event, cfg, run_dir)
+        if p:
+            pdfs.append(p)
+            urls.append(url)
+            page = page or filing
+    log.info("EDGAR: %d documents for %s", len(pdfs), event.ticker)
+    return pdfs, page, urls
+
+
+NEWSWIRES = ("newswire.ca", "globenewswire.com", "businesswire.com", "prnewswire.com",
+             "newsfilecorp.com", "accessnewswire.com")
+
+
+def _site(url: str) -> str:
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def press_release(event: EarningsEvent, cfg, run_dir: Path
+                  ) -> tuple[list[Path], str | None, list[str]]:
+    """The results press release, published as a web page by a newswire or on the company's
+    saved site (never a news article), printed to PDF. Returns what search_documents does."""
+    period = f"{event.fiscal or 'latest'} {event.fiscal_year or ''}".strip()
+    source = load_sources(cfg.path(cfg.documents.ir_sources_file)).get(event.ticker) or {}
+    official = {*NEWSWIRES, _site(source.get("ir_url") or "")} - {""}
+    found = llm.find_press_release_urls(cfg.llm.model, event.name, event.ticker, period,
+                                        str(event.date))
+    for url in [u for u in found if _site(u) in official][:4]:
+        html = _get_html(url, False)
+        if not html:
+            continue
+        p = html_to_pdf(html, _unchecked(run_dir) / "press_release.pdf")
+        p = _keep_if_report(p, url, event, cfg, run_dir)
+        if p:
+            log.info("Using the press release of %s: %s", event.ticker, url)
+            return [p], url, [url]
+    return [], None, []
+
+
 def search_documents(event: EarningsEvent, cfg, run_dir: Path
                      ) -> tuple[list[Path], str | None, list[str]]:
     """Last resort: a Google search for the report's PDFs, on any site.
@@ -275,11 +370,12 @@ def search_documents(event: EarningsEvent, cfg, run_dir: Path
     Each PDF is read by the LLM and only kept if it is this company's report for this quarter.
     Returns (pdfs, page_they_were_on, their_urls).
     """
-    dcfg, model = cfg.documents, cfg.llm.model
+    dcfg = cfg.documents
     oldest = event.date - dt.timedelta(days=45)
     period = f"{event.fiscal or 'latest'} {event.fiscal_year or ''}".strip()
     found: dict[str, tuple[str, str]] = {}  # PDF -> (link text, page)
-    for url in llm.find_report_urls(model, event.name, event.ticker, period, str(event.date))[:8]:
+    for url in llm.find_report_urls(cfg.llm.model, event.name, event.ticker, period,
+                                    str(event.date))[:8]:
         if ".pdf" in urlparse(url).path.lower():
             found.setdefault(url, ("", url))
             continue
@@ -293,25 +389,11 @@ def search_documents(event: EarningsEvent, cfg, run_dir: Path
     for href, (text, source_page) in list(found.items())[:8]:
         if _is_bad(href, text) or (last_modified(href) or event.date) < oldest:
             continue
-        unchecked = run_dir / "search"  # not in run_dir itself until checked
-        unchecked.mkdir(parents=True, exist_ok=True)
-        p = download_pdf(href, unchecked, min(dcfg.get("max_pdf_mb", 150), 40), UA, text)
+        p = download_pdf(href, _unchecked(run_dir), min(dcfg.get("max_pdf_mb", 150), 40), UA, text)
+        p = p and _keep_if_report(p, href, event, cfg, run_dir)
         if not p:
             continue
-        try:
-            answer = llm.check_report_pdf(model, p.read_bytes(), event.name, event.ticker,
-                                          str(event.date))
-        except Exception as exc:  # noqa: BLE001 - not checked = not used
-            log.warning("Could not check %s: %s", href, exc)
-            answer = {}
-        if answer.get("match") is not True:
-            log.info("Search result is not the report of %s: %s", event.ticker, href)
-            p.unlink()
-            continue
-        name = p.name
-        if not link_period(name) and answer.get("quarter") in QUARTER_WORDS and answer.get("year"):
-            name = f"{answer['year']}_{answer['quarter']}_{name}"  # infer_period reads it
-        pdfs.append(p.replace(run_dir / name))
+        pdfs.append(p)
         urls.append(href)
         page = page or source_page
     log.info("Google search: %d PDFs for %s", len(pdfs), event.ticker)

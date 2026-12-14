@@ -31,6 +31,8 @@ documents:
   max_pdfs_per_company: 12     # every PDF of the report's quarter (release, report, slides, ...)
   wait_for_pdfs_days: 14       # no PDFs found: the report waits (no video from news alone) and every
                                # run looks again, until this many days after the report date
+  press_release_after_days: 2  # still no PDFs this many days after the report date: use the results
+                               # press release (newswire or company web page) on its own
   max_pdf_mb: 150              # NotebookLM per-source limit is ~200MB
   extra_web_sources: 2
   exclude_domains:             # paywalled / unscrapable sources NotebookLM can't read

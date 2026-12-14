@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from . import check, collector, dashboard
+from . import check, collector, dashboard, sites
 from .report_status import DONE, FAILED, PENDING, SKIP, ReportStatus, ticker_of
 from .state import State
 
@@ -60,6 +60,8 @@ def update_link(cfg, key: str, url: str) -> str | None:
     if (parts.scheme not in ("http", "https") or "." not in (parts.hostname or "")
             or parts.username or len(url) > 1000 or any(c.isspace() for c in url)):
         return "enter the full address of the page, starting with https://"
+    if sites.off_limits(url):
+        return "this site doesn't allow automated access, so the job can't use it"
     status = ReportStatus(cfg.path(cfg.storage.get("status_file", "data/report_status.csv")))
     row = status.get(key)
     if not row:
