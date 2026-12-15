@@ -14,6 +14,7 @@ RETRY_STATUS = {500, 502, 503, 504}
 
 def get_service(client_secrets: Path, token_file: Path, interactive: bool = False):
     """interactive=True always opens the Google sign-in, so you can pick another channel."""
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -23,7 +24,12 @@ def get_service(client_secrets: Path, token_file: Path, interactive: bool = Fals
     if token_file.exists() and not interactive:
         creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except RefreshError as exc:
+            # invalid_grant: expired (consent screen in "Testing" = 7-day tokens) or revoked
+            raise RuntimeError(f"YouTube token expired or revoked ({exc.args[0] if exc.args else exc}) - "
+                               "run: python -m e2v.pipeline auth-youtube") from exc
     if not creds or not creds.valid:
         if not interactive:
             raise RuntimeError("YouTube token missing/invalid - run: python -m e2v.pipeline auth-youtube")
