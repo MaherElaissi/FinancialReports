@@ -168,11 +168,17 @@ def _notify_alert(checks: dict[str, dict]) -> str:
             f'<div class="dim">Fix: {_e(c.get("fix"))}</div></div></div>')
 
 
+_NO_LINK_NEEDED = {NOTEBOOK, READY, UPLOADING, DONE, SKIP}
+
+
 def _alerts_html(rows: list[dict]) -> str:
-    """Reports whose saved results page gave no PDFs, each with a box to update the link."""
+    """Reports still waiting for their PDFs, each with a box to update the link.
+
+    A report that got past the documents step (its PDFs were found another way) or is
+    skipped no longer needs the link: it is not listed."""
     out = []
     for r in rows:
-        if not r.get("link_alert") or r.get("stage") == SKIP:
+        if not r.get("link_alert") or r.get("stage") in _NO_LINK_NEEDED:
             continue
         q = quote_plus(f"{r.get('company') or r.get('symbol')} {r.get('period') or (r.get('earnings_date') or '')[:4]} "
                        f"quarterly results")
