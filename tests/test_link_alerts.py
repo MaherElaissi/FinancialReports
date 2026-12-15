@@ -106,6 +106,13 @@ def test_dashboard_alert_escapes_and_offers_a_box():
                                            dt.datetime(2026, 12, 10))
 
 
+@pytest.mark.parametrize("stage", ["notebook", "ready", "uploading", "done", "skip"])
+def test_dashboard_hides_alert_once_the_report_got_its_pdfs(stage):
+    row = {"key": KEY, "symbol": "DOO.TO", "company": "BRP", "earnings_date": "2026-12-03",
+           "link_alert": "2 document(s) were found on SEC EDGAR and used.", "stage": stage}
+    assert "Links to update" not in render([row], [], Path("logs"), dt.datetime(2026, 12, 10))
+
+
 def test_save_link_from_the_dashboard(env):
     cfg, status, _, _, src = env
     status.update(KEY, stage="failed", attempts=3, link_alert="x", searched_on="2026-12-10")
