@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Financial Reports Uploader</title>
+  <meta name="description" content="A personal tool that turns quarterly results of TSX-listed companies into explainer videos for the Financial Reports YouTube channel.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Financial Reports Uploader</h1>
+  <p class="lead">A personal tool that turns the quarterly results of large TSX-listed companies into short explainer videos for the <strong>Financial Reports</strong> YouTube channel.</p>
+
+  <h2>What it does</h2>
+  <ul>
+    <li>Reads public earnings calendars to find which Canadian companies (TSX, $1B+ market cap) report results.</li>
+    <li>Downloads each company's published quarterly-results documents from its investor-relations site or SEC EDGAR.</li>
+    <li>Generates an explainer video and a Short that summarize the results.</li>
+    <li>Uploads the videos to the owner's own YouTube channel, sets a thumbnail and adds them to the channel's playlist.</li>
+  </ul>
+
+  <h2>How it uses your Google account</h2>
+  <p>The app signs in with Google only to manage the owner's YouTube channel. It asks for two YouTube permissions:</p>
+  <ul>
+    <li><strong>Upload videos</strong> (<code>youtube.upload</code>): to publish the generated videos.</li>
+    <li><strong>Manage your YouTube account</strong> (<code>youtube</code>): to read the channel name, set custom thumbnails and add videos to a playlist.</li>
+  </ul>
+  <p>It never deletes videos, reads comments or messages, or accesses any other Google data. Videos are labelled as containing AI-generated (synthetic) content.</p>
+
+  <h2>Who can use it</h2>
+  <p>This is a single-user tool run by the channel owner on their own computer. It is not a public service and has no sign-up.</p>
+
+  <h2>More</h2>
+  <ul>
+    <li><a href="privacy.html">Privacy policy</a></li>
+    <li><a href="https://github.com/MaherElaissi/FinancialReports">Source code on GitHub</a></li>
+  </ul>
+
+  <footer>Videos produced by this tool are summaries for information only and are not investment advice.</footer>
+</main>
+</body>
+</html>
