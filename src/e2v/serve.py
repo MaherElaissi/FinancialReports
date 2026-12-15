@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from . import check, collector, dashboard, sites
+from . import check, collector, dashboard, runlock, sites
 from .report_status import DONE, FAILED, PENDING, SKIP, ReportStatus, ticker_of
 from .state import State
 
@@ -29,7 +29,10 @@ CHECK_HEADER = "X-E2V-Check"  # a custom header: other websites can't send it to
 
 
 def running_job(cfg) -> dict | None:
-    """The run in progress, if any (started, not finished, not stale)."""
+    """The run in progress, if any: the run lock is held and a run started, not finished, not
+    stale. A run that died without writing its end leaves the lock free, so it doesn't block."""
+    if not runlock.held(cfg):
+        return None
     cutoff = dt.datetime.now() - dt.timedelta(hours=dashboard.STALE_HOURS)
     for j in State(cfg.path(cfg.storage.state_db)).jobs(10):
         if not j["finished_at"] and dt.datetime.fromisoformat(j["started_at"]) > cutoff:

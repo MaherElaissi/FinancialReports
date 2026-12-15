@@ -26,7 +26,6 @@ import argparse
 import datetime as dt
 import json
 import logging
-import os
 import sys
 import traceback
 from pathlib import Path
@@ -735,22 +734,9 @@ def _lock(cfg):
     working on the same report would create two notebooks. The OS frees the lock if the
     process dies, so a crashed run never blocks the next one.
     """
-    path = cfg.path(cfg.storage.state_db).parent / "run.lock"
-    fh = open(path, "a+")
-    try:
-        if os.name == "nt":
-            import msvcrt
+    from . import runlock
 
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        return None
-    return fh
+    return runlock.acquire(cfg)
 
 
 def _recorded(name: str, body):

@@ -15,6 +15,7 @@ from urllib.parse import quote_plus
 
 from .report_status import (DOCUMENTS, DONE, FAILED, NOTEBOOK, PENDING, READY, SCHEDULED, SKIP,
                             UPLOADING, ReportStatus)
+from . import runlock
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -58,10 +59,14 @@ def _duration(a: str, b: str | None) -> str:
     return f"{s // 3600}h {s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m {s % 60:02d}s"
 
 
-def _job_result(job: dict) -> tuple[str, str]:
+def _job_result(job: dict, live: bool | None = None) -> tuple[str, str]:
+    """live: whether a run holds the run lock now (None = unknown). With the lock free, a run
+    with no end died without writing it."""
     if not job["finished_at"]:
         age = dt.datetime.now() - dt.datetime.fromisoformat(job["started_at"])
-        return ("Running", "info") if age < dt.timedelta(hours=STALE_HOURS) else ("Interrupted", "bad")
+        if live is False or age >= dt.timedelta(hours=STALE_HOURS):
+            return "Interrupted", "bad"
+        return "Running", "info"
     r = job["result"] or ""
     tone = {"ok": "ok", "nothing to do": "muted", "waiting": "muted", "skipped": "muted",
             "errors": "warn"}.get(r, "bad")
@@ -196,7 +201,8 @@ def _alerts_html(rows: list[dict]) -> str:
 
 
 def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
-           checks: dict[str, dict] | None = None, tasks: list[dict] | None = None) -> str:
+           checks: dict[str, dict] | None = None, tasks: list[dict] | None = None,
+           live: bool | None = None) -> str:
     rows = sorted(rows, key=lambda r: r.get("earnings_date") or "", reverse=True)
     counts: dict[str, int] = {}
     for r in rows:
@@ -205,12 +211,12 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
 
     last = jobs[0] if jobs else None
     if last:
-        text, tone = _job_result(last)
+        text, tone = _job_result(last, live)
         last_html = (f'<div class="value">{_e(_when(last["started_at"]))}</div>'
                      f'<div class="sub">{_badge(text, tone)} {_e(last["command"])}</div>')
     else:
         last_html = '<div class="value">Never</div><div class="sub">No run recorded yet</div>'
-    running = bool(last and _job_result(last)[0] == "Running")
+    running = bool(last and _job_result(last, live)[0] == "Running")
     tiles = [
         ("Last run", last_html),
         ("Next run", _next_run_html(tasks, now, running)),
@@ -263,7 +269,7 @@ def render(rows: list[dict], jobs: list[dict], logs_dir: Path, now: dt.datetime,
 
     job_rows = []
     for j in jobs:
-        text, tone = _job_result(j)
+        text, tone = _job_result(j, live)
         grouped: dict[str, list[str]] = {}  # same outcome (e.g. waiting for quota) -> tickers
         for n in j["notes"]:
             if n["key"] != "*":
@@ -307,7 +313,7 @@ def write(cfg) -> Path | None:
         from .scheduler import task_runs
 
         page = render(status.rows(), state.jobs(40), path.parent / "logs", dt.datetime.now(),
-                      load_results(cfg), task_runs())
+                      load_results(cfg), task_runs(), runlock.held(cfg))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(page, encoding="utf-8")
         return path
