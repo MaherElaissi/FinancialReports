@@ -233,21 +233,46 @@ def last_modified(url: str, ua: str = UA) -> dt.date | None:
         return None
 
 
+def _embedded_pdf(html: bytes, base_url: str) -> str | None:
+    """The PDF shown by a viewer page (<object>, <embed> or <iframe>), if there is one."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all(["object", "embed", "iframe"]):
+        src = urljoin(base_url, (tag.get("data") or tag.get("src") or "").strip())
+        parts = urlparse(src)
+        if parts.scheme in ("http", "https") and (parts.path.lower().endswith(".pdf")
+                                                  or tag.get("type") == "application/pdf"):
+            return src
+    return None
+
+
+def _fetch(url: str, dest: Path, max_mb: int, ua: str) -> str:
+    """Save `url` in `dest`. Returns its final address, after redirects."""
+    with sites.get(url, headers={"User-Agent": ua}, timeout=120, stream=True) as r:
+        r.raise_for_status()
+        size = 0
+        with open(dest, "wb") as fh:
+            for chunk in r.iter_content(1 << 16):
+                size += len(chunk)
+                if size > max_mb * 1024 * 1024:
+                    raise ValueError(f"{url} exceeds {max_mb} MB")
+                fh.write(chunk)
+        return r.url
+
+
 def download_pdf(url: str, dest_dir: Path, max_mb: int, ua: str = UA, text: str = ""
                  ) -> Path | None:
+    """Download a PDF. Some sites (laurentianbank.ca) answer a .pdf link with a web page that
+    shows the PDF from another address: that one is then downloaded."""
     dest = dest_dir / _file_name(url, text)
     if dest.exists() and dest.read_bytes()[:5].startswith(b"%PDF"):  # from an earlier run
         return dest
     try:
-        with sites.get(url, headers={"User-Agent": ua}, timeout=120, stream=True) as r:
-            r.raise_for_status()
-            size = 0
-            with open(dest, "wb") as fh:
-                for chunk in r.iter_content(1 << 16):
-                    size += len(chunk)
-                    if size > max_mb * 1024 * 1024:
-                        raise ValueError(f"{url} exceeds {max_mb} MB")
-                    fh.write(chunk)
+        final_url = _fetch(url, dest, max_mb, ua)
+        if not dest.read_bytes()[:5].startswith(b"%PDF"):
+            embedded = _embedded_pdf(dest.read_bytes(), final_url)
+            if embedded:
+                log.info("%s is a page showing %s", url, embedded)
+                _fetch(embedded, dest, max_mb, ua)
         if not dest.read_bytes()[:5].startswith(b"%PDF"):
             raise ValueError(f"{url} is not a PDF")
         return dest
@@ -407,7 +432,8 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path,
 
     Tries the saved page ("configured"), then one found with a Google search ("discovered"); a
     discovered page that worked is saved in ir_sources.yaml for next quarter's report.
-    Returns (downloaded_pdfs, ir_url_used, their_urls). PDFs already in `run_dir` from an
+    Returns (downloaded_pdfs, ir_url_used, their_urls). Without any PDF, the urls are the links
+    that were found but could not be downloaded. PDFs already in `run_dir` from an
     earlier, interrupted run are not downloaded again.
     """
     dcfg = cfg.documents
@@ -417,6 +443,7 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path,
     source = sources.get(event.ticker) or {}
     saved = source_urls(source, event)
     tried = set()
+    failed: list[str] = []
 
     ir_url = None
     for attempt, ir_url in [*(("configured", u) for u in saved), ("discovered", None)]:
@@ -464,4 +491,5 @@ def collect_documents(event: EarningsEvent, cfg, run_dir: Path,
             if attempt == "discovered":
                 save_source(src_file, event.ticker, event.name, by_year(ir_url, event.date.year))
             return pdfs, ir_url, urls
-    return [], saved[0] if saved else ir_url, []
+        failed += [h for h in links if h not in failed]
+    return [], saved[0] if saved else ir_url, failed
