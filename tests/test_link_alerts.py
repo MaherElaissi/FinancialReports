@@ -139,3 +139,63 @@ def test_save_link_from_the_dashboard(env):
     row = status.get(KEY)
     assert row["stage"] == "pending" and row["attempts"] == "0"
     assert not row.get("link_alert") and not row.get("searched_on")
+
+
+# ---------------------------------------------------------------- PDF links that open a viewer page
+
+VIEWER = "https://bank.example/docs/2026/Q4/report.pdf?documentId=1"
+ASSET = "https://assets.example/x/report.pdf"
+
+
+def _serve(monkeypatch, answers):
+    asked = []
+
+    class Response:
+        def __init__(self, url):
+            self.url, self.body = url, answers[url]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, size):
+            yield self.body
+    monkeypatch.setattr(collector.sites, "get",
+                        lambda url, **k: asked.append(url) or Response(url))
+    return asked
+
+
+@pytest.mark.parametrize("tag", [f'<object data="{ASSET}"></object>',
+                                 '<iframe src="//assets.example/x/report.pdf"></iframe>',
+                                 f'<iframe src="https://ads.example/x"></iframe><embed src="{ASSET}">'])
+def test_pdf_inside_a_viewer_page_is_downloaded(monkeypatch, tmp_path, tag):
+    asked = _serve(monkeypatch, {VIEWER: f"<html>{tag}</html>".encode(), ASSET: b"%PDF-1.6 x"})
+    p = collector.download_pdf(VIEWER, tmp_path, 10)
+    assert p.name == "report.pdf" and p.read_bytes() == b"%PDF-1.6 x" and asked == [VIEWER, ASSET]
+
+
+@pytest.mark.parametrize("page", [b"<html>Access denied</html>",
+                                  f'<object data="{ASSET}"></object>'.encode()])
+def test_web_page_is_never_kept_as_a_pdf(monkeypatch, tmp_path, page):
+    _serve(monkeypatch, {VIEWER: page, ASSET: f'<object data="{ASSET}"></object>'.encode()})
+    assert collector.download_pdf(VIEWER, tmp_path, 10) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_alert_says_when_pdfs_were_found_but_not_downloaded(env, monkeypatch):
+    _, status, *_ = env
+    link = "https://news.brp.com/2027/Q3/report.pdf"
+    monkeypatch.setattr(collector, "_get_html", lambda *a: f'<a href="{link}">Q3</a>')
+    monkeypatch.setattr(collector, "download_pdf", lambda *a: None)
+    monkeypatch.setattr(collector.llm, "discover_ir_page", lambda *a: None)
+    for name in ("search_documents", "edgar_documents", "press_release"):
+        monkeypatch.setattr(collector, name, lambda *a: ([], None, []))
+    with pytest.raises(pipeline.NoPdfsYet):
+        _documents(env)
+    alert = status.get(KEY)["link_alert"]
+    assert "lists 1 PDF(s)" in alert and "could not download" in alert

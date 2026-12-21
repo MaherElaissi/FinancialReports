@@ -316,9 +316,11 @@ DASHBOARD_URL = "http://127.0.0.1:8765/"
 
 
 def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportStatus,
-            saved_page: str | None) -> tuple[list[Path], str | None, list[str]]:
+            saved_page: str | None, failed: list[str]
+            ) -> tuple[list[Path], str | None, list[str]]:
     """The saved page gave nothing: look for the report with Google, and alert the user that
-    the link needs an update. Returns what collect_documents does."""
+    the link needs an update. `failed` are the PDF links on the saved page that could not be
+    downloaded. Returns what collect_documents does."""
     pdfs, page, urls = collector.collect_documents(event, cfg, run_dir, ("discovered",))
     searches = [("with a Google search", collector.search_documents),
                 ("on SEC EDGAR", collector.edgar_documents)]
@@ -334,8 +336,14 @@ def _search(event: EarningsEvent, cfg, run_dir: Path, key: str, status: ReportSt
             where = how
         except Exception as exc:  # noqa: BLE001
             log.warning("Looking for the report %s failed: %s", how, exc)
-    problem = ("The saved link gave no PDFs for this report (not posted yet, moved, or the site "
-               "blocks the job)." if saved_page else "No results page is saved for this company.")
+    if failed:
+        problem = (f"The saved link lists {len(failed)} PDF(s) for this report, but the job could "
+                   "not download them. The link itself looks right.")
+    elif saved_page:
+        problem = ("The saved link gave no PDFs for this report (not posted yet, moved, or the "
+                   "site blocks the job).")
+    else:
+        problem = "No results page is saved for this company."
     source = collector.load_sources(cfg.path(cfg.documents.ir_sources_file)).get(event.ticker) or {}
     if pdfs and page in collector.source_urls(source, event):
         status.update(key, link_alert="", link_suggestion="", news_links="")  # saved just now
@@ -382,7 +390,7 @@ def _documents(event: EarningsEvent, cfg, run_dir: Path, key: str, status: Repor
     else:  # saved there by hand, for sites that refuse the job (BRP)
         pdfs = [p for p in sorted(run_dir.glob("*.pdf")) if p.read_bytes()[:5] == b"%PDF-"]
     if not pdfs and status.get(key).get("searched_on") != str(_today(cfg)):
-        pdfs, ir_url, pdf_urls = _search(event, cfg, run_dir, key, status, ir_url)
+        pdfs, ir_url, pdf_urls = _search(event, cfg, run_dir, key, status, ir_url, pdf_urls)
     # The file names too: some sites' PDF links are only an id (/static-files/<id>).
     quarter, year = collector.infer_period(event, pdf_urls + [p.name for p in pdfs])
     period = f"{quarter} {year}" if quarter else str(year)
