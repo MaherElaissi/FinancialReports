@@ -1,12 +1,12 @@
 requests>=2.34.2
 beautifulsoup4>=4.15.0
-pyyaml>=6.0.4
+pyyaml>=6.0.5
 pillow>=12.3.0            # YouTube thumbnails
 python-dotenv>=1.2.4
 notebooklm-py[browser]>=0.8.7
 google-genai>=2.33.0
 google-api-python-client>=2.204.1
-google-auth-oauthlib>=1.5.0
-playwright>=1.66.0        # optional: renders JS-heavy investor-relations pages
+google-auth-oauthlib>=1.6.0
+playwright>=1.66.1        # optional: renders JS-heavy investor-relations pages
 pytest>=9.2.0
 tzdata>=2026.6          # timezone data on Windows
